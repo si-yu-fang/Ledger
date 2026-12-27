@@ -1,121 +1,75 @@
-# 旅行與日常記帳 App
+# 旅行與日常記帳：FastAPI 版
 
-記帳當下就記清楚「誰付的」「算誰的」「屬於哪一類」，結束後不用再把整份筆記貼給 AI 重算。
+記帳當下就記清楚「誰付的」「算誰的」「屬於哪一類」，結束後自動算出誰要轉給誰。
 
-手機優先的網頁，電腦也能用。帳目存在自己主機上的一個 `duck.db`。
+這個分支只有子專案，沒有主程式。`projects/ledger/` 整個資料夾放進主程式的 `projects/` 就能用。Node 版在 `dev-node` 分支。
 
-## 在自己電腦上跑
+## 放進主程式
 
-需要 Node 22.9 以上。
+1. 把 `projects/ledger/` 複製到主程式的 `projects/ledger/`。
+2. 主程式的 `requirements.txt` 加一行。正式環境的 Python 映像檔缺少一些時區舊名，例如 `Europe/Kiev`：
 
-```bash
-npm install
-npm start
+```text
+tzdata==2026.6
 ```
 
-打開 http://localhost:3000 。沒有設定寄信時，登入碼會印在終端機。
+3. 讓容器讀得到設定，在 `docker-compose.yml` 的 `app` 底下加：
 
-```bash
-npm test
+```yaml
+    env_file: [{path: .env, required: false}]
 ```
 
-## 用 Docker 跑
+主程式會自動掛上這兩個網址：
 
-映像檔用 Alpine，下載大小約 55MB，執行時約用 50 到 90MB 記憶體。帳目存在容器外的 `data/duck.db`，更新、重啟或重建容器都不會消失。
+| 網址 | 內容 |
+|---|---|
+| `/projects/ledger/` | 網頁 |
+| `/api/ledger/` | API |
+
+主程式要做到三件事：掛載 `router` 並執行它的 `lifespan`、提供 `page/` 的靜態檔、只跑一個 worker。
+
+## 設定
+
+| 環境變數 | 說明 |
+|---|---|
+| `LEDGER_ALLOWED_EMAILS` | 可以登入的 email，用逗號分隔。被加進帳本的人自動可以登入。沒填時，新的人都不能登入 |
+| `LEDGER_SMTP_URL` | 寄信用，例如 `smtps://me%40gmail.com:應用程式密碼@smtp.gmail.com:465`。沒填時登入碼只會出現在伺服器紀錄 |
+| `LEDGER_MAIL_FROM` | 寄件人，沒填就用上面的帳號 |
+| `LEDGER_BACKUP_TO` | 每天收備份的信箱，沒填就不寄 |
+| `DATA_DIR` | 資料夾，帳存在裡面的 `ledger.duckdb`。沒填時用 `projects/ledger/.runtime/` |
+
+## 檔案
+
+| 檔案 | 內容 |
+|---|---|
+| `router.py` | API、登入、權限、開關資料庫 |
+| `models.py` | 檢查每個欄位，錯誤訊息也在這裡 |
+| `store.py` | DuckDB 資料表和交易 |
+| `backup.py` | 每日備份信和還原指令 |
+| `mail.py`、`times.py` | 寄信、時區計算 |
+| `page/` | 畫面。結算在 `page/core.js`，由瀏覽器計算 |
+| `test_ledger.py`、`test_core.mjs` | 測試，不需要主程式 |
+
+## 測試
+
+需要 Python 3.13 和 Node 22 以上，Node 只用來測網頁的計算。
 
 ```bash
-cp .env.example .env
-```
-
-打開 `.env` 填 `ALLOWED_EMAILS` 和寄信設定。只在自己電腦試用時，把 `SMTP_URL` 那行刪掉，登入碼會出現在 `docker compose logs`。
-
-```bash
-docker compose up -d --build
-docker compose logs
-docker compose down
-```
-
-打開 http://localhost:3000 。`data` 資料夾就是全部的帳，不要刪，也不要在 app 執行時搬動它。
-
-容器只開給本機連線。放上雲端主機時，前面要再加一層 HTTPS，例如 Caddy。
-
-在 Apple 晶片的 Mac 上替一般雲端主機打包：
-
-```bash
-docker build --platform linux/amd64 -t ledger .
+pip install -r requirements.txt -r requirements-dev.txt
+python -m pytest -q
 ```
 
 ## 備份與還原
 
-`.env` 填好 `SMTP_URL` 和 `BACKUP_TO` 後，app 每天會把所有帳本寄到 `BACKUP_TO`，附件是 `ledger-日期.json.gz`。沒有變動的日子不寄，寄失敗會每小時重試。
+每天把所有帳本寄到 `LEDGER_BACKUP_TO`，附件是 `ledger-日期.json.gz`。沒有變動的日子不寄，寄失敗會每小時重試。備份不包含登入狀態。
 
-備份包含帳本、成員 email 和每一筆帳，不包含登入狀態，所以還原後要重新登入。最多可能少最近一天的帳。
-
-還原只能放進空的資料庫，不會蓋掉現有的帳：
+還原只能放進空的資料庫，不會蓋掉現有的帳。先停掉網站，在主程式的資料夾執行：
 
 ```bash
-docker compose down
-mv data data-old
-docker compose run --rm -T app node backup.js < ledger-2026-12-25.json.gz
-docker compose up -d
+docker compose run --rm -T app python -m projects.ledger.backup < ledger-2026-12-25.json.gz
 ```
 
-## 架構
-
-```text
-手機、電腦瀏覽器  →  server.js  →  data/duck.db
-                         ↓
-                 Frankfurter 匯率
-```
-
-| 檔案 | 內容 |
-|---|---|
-| `server.js` | 登入、權限、帳本與帳目 API、匯率查詢 |
-| `db.js` | 開啟 DuckDB 和建立資料表 |
-| `backup.js` | 每日備份信和還原指令 |
-| `public/core.js` | 結算、類別拆分、時區計算，前後端共用 |
-| `public/app.js`、`style.css` | 畫面，沒有使用框架 |
-
-`duck.db` 一次只能由一個程式開啟，所以只跑一份 `server.js`，也不要把檔案放在 Google Drive、iCloud 或 Dropbox 的同步資料夾。
-
-## 放上雲端
-
-用 Fly.io，一台 512MB 的機器加 1GB 硬碟，放在法蘭克福。設定都在 `fly.toml`，網址會是 https://ledger-c25203.fly.dev 。
-
-費用是 2026 年 12 月查的：機器每月約 4.3 美元，硬碟 0.15 美元。[免費方案](https://docs.fly.io/about/pricing)綁信用卡後每月含 5 美元用量，所以預計不用付錢，超過的部分會收費。
-
-### 第一次
-
-1. 在 https://fly.io 註冊，綁信用卡，選 Free 方案。
-2. 在 Google 帳號建立「應用程式密碼」，需要先開兩步驟驗證。
-3. 打開 `.env.fly`，把密碼和 email 填進去。`SMTP_URL` 裡 email 的 `@` 要寫成 `%40`，密碼不要有空格。這個檔案不會進 git，也不會進映像檔。
-4. 依序執行：
-
-```bash
-brew install flyctl
-fly auth login
-fly apps create ledger-c25203
-fly volumes create ledger_data --region fra --size 1 --yes
-fly secrets import --stage < .env.fly
-fly deploy --ha=false
-```
-
-一定要保留 `--ha=false`。`duck.db` 只能由一台機器開啟，多開一台會變成兩份不同的帳。
-
-### 之後
-
-```bash
-fly deploy --ha=false
-fly logs
-```
-
-| 設定 | 說明 |
-|---|---|
-| `ALLOWED_EMAILS` | 可以登入的 email，用逗號分隔。被加進帳本的人會自動可以登入。上線時沒填，程式不會啟動 |
-| `SMTP_URL`、`MAIL_FROM` | 寄登入碼用的信箱。沒填時登入碼會出現在 `fly logs` |
-| `BACKUP_TO` | 每天收備份的信箱。沒填就不寄備份 |
-
-備份：除了每天寄到信箱的那份，Fly 也會每天自動備份硬碟，保留 5 天。
+Node 版的 `duck.db` 是較新的 DuckDB 寫的，這裡打不開，要用它的備份檔還原。兩版的備份格式相同。
 
 ## 記帳規則
 

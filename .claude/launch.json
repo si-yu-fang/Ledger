@@ -1,7 +1,0 @@
-{
-  "version": "0.0.1",
-  "configurations": [
-    { "name": "ledger", "runtimeExecutable": "npm", "runtimeArgs": ["start"], "port": 3000 },
-    { "name": "demo", "runtimeExecutable": "node", "runtimeArgs": ["demo.js"], "port": 3000 }
-  ]
-}

@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { settle, track, split, fillBlanks, byCategory, wall, toUtc } from '../public/core.js'
+import { settle, track, split, fillBlanks, byCategory, wall, toUtc } from './page/core.js'
 
 const F = { id: 'f', name: 'F' }
 const Y = { id: 'y', name: 'Y' }

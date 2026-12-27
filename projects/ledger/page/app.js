@@ -11,7 +11,7 @@ const starterCategories = () => [
   ...['Food', 'Drinks', 'Transport', 'Lodging', 'Sights', 'Shopping'].map(name => ({ name, split: null })),
   { name: 'Supermarket', split: { Food: 50, Drinks: 50 } }
 ]
-const state = { me: null, books: [], book: null, raw: '', scope: 'mine', order: localStorage.getItem('order') || 'time' }
+const state = { me: null, books: [], book: null, raw: '', scope: 'mine', order: localStorage.getItem('ledger-order') || 'time' }
 
 function h(tag, props, ...kids) {
   const el = document.createElement(tag)
@@ -28,7 +28,7 @@ function h(tag, props, ...kids) {
 async function api(method, path, body) {
   let res
   try {
-    res = await fetch('/api' + path, {
+    res = await fetch('/api/ledger' + path, {
       method, headers: { 'Content-Type': 'application/json' }, body: method === 'GET' ? undefined : JSON.stringify(body || {})
     })
   } catch {
@@ -42,7 +42,7 @@ async function api(method, path, body) {
     sheet.close()
     render()
   }
-  if (!res.ok) throw Object.assign(new Error(data.error || 'The server did not respond. Try again'), { status: res.status })
+  if (!res.ok) throw Object.assign(new Error(data.detail || 'The server did not respond. Try again'), { status: res.status })
   return { data, raw }
 }
 
@@ -274,7 +274,7 @@ function entriesView(book) {
     h('div', { class: 'list' }, h('div', { class: 'order', role: 'group', 'aria-label': 'Order by' }, h('span', { class: 'soft' }, 'Order by'),
       choices('order', [['time', 'Time'], ['spending', 'Spending']], state.order, v => {
         state.order = v
-        localStorage.setItem('order', v)
+        localStorage.setItem('ledger-order', v)
         render()
       })),
     h('ul', null, list.map(e => h('li', null, h('button', { class: 'entry', onclick: () => openEntry(e) },
@@ -567,10 +567,10 @@ async function go() {
   if (state.me && id && id !== 'new' && id !== 'books' && state.book?.id !== id) {
     try {
       await refresh()
-      localStorage.setItem('last', id)
+      localStorage.setItem('ledger-last', id)
     } catch (e) {
       toast(e.message)
-      if (e.status === 404) localStorage.removeItem('last')
+      if (e.status === 404) localStorage.removeItem('ledger-last')
       location.hash = 'books'
     }
     return
@@ -596,7 +596,7 @@ async function start() {
         h('button', { class: 'primary', onclick: start }, 'Try again')))
     }
   }
-  const last = localStorage.getItem('last')
+  const last = localStorage.getItem('ledger-last')
   if (state.me && !location.hash && state.books.some(b => b.id === last)) history.replaceState(null, '', '#' + last)
   await go()
 }

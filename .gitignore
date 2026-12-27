@@ -1,5 +1,7 @@
-node_modules/
 data/
+.runtime/
 .env*
-!.env.example
 .DS_Store
+__pycache__/
+.pytest_cache/
+node_modules/
