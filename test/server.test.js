@@ -49,7 +49,7 @@ test('two people share one book, outsiders are kept out, data survives a restart
 
   const f = await signIn('f@example.com')
   const setup = {
-    mode: 'trip', name: '波羅的海', currency: 'DKK', settle_currency: 'DKK', home_tz: 'Asia/Taipei',
+    mode: 'trip', name: '波羅的海', currency: 'DKK', settle_currency: 'DKK', home_tz: 'Asia/Taipei', start_date: '2025-09-01',
     categories: [{ name: 'Food' }, { name: 'Drinks' }, { name: 'Supermarket', split: { Food: 50, Drinks: 50 } }],
     members: [{ name: 'F', email: 'f@example.com' }, { name: 'Y', email: 'Y@example.com' }]
   }
@@ -60,7 +60,7 @@ test('two people share one book, outsiders are kept out, data survives a restart
   const y = await signIn('y@example.com')
   const x = await signIn('x@example.com')
   assert.equal((await call('GET', path, null, x)).status, 404)
-  assert.deepEqual((await call('GET', '/api/me', null, y)).data.books, [{ id, name: '波羅的海', mode: 'trip', members: 2 }])
+  assert.deepEqual((await call('GET', '/api/me', null, y)).data.books, [{ id, name: '波羅的海', mode: 'trip', start_date: '2025-09-01', members: 2 }])
   assert.deepEqual((await call('GET', '/api/me', null, x)).data.books, [])
   let book = (await call('GET', path, null, y)).data
   const [F, Y] = book.members
@@ -71,7 +71,20 @@ test('two people share one book, outsiders are kept out, data survives a restart
   assert.equal((await call('PUT', `${path}/expenses/entry-0001`, { ...entry, amount: 1 }, f)).status, 200)
   assert.equal((await call('PUT', `${path}/expenses/entry-0001`, entry, f)).status, 200)
   assert.equal((await call('PUT', `${path}/expenses/entry-0002`, { ...entry, amount: 10869.01, paid_by: Y.id }, y)).status, 200)
+  const shared = { ...entry, amount: 30, payers: { [F.id]: 20, [Y.id]: 10 } }
+  assert.equal((await call('PUT', `${path}/expenses/entry-0003`, { ...shared, payers: { [F.id]: 20, [Y.id]: 9 } }, f)).status, 400)
+  assert.equal((await call('PUT', `${path}/expenses/entry-0003`, { ...shared, payers: { [F.id]: 20, nobody: 10 } }, f)).status, 400)
+  assert.equal((await call('PUT', `${path}/expenses/entry-0003`, shared, f)).status, 200)
+  assert.deepEqual((await call('GET', path, null, y)).data.expenses.find(e => e.id === 'entry-0003').payers, shared.payers)
+  await call('DELETE', `${path}/expenses/entry-0002`, {}, y)
   assert.equal((await call('PUT', path, { ...setup, members: book.members, removed: [Y.id] }, f)).status, 409)
+  await call('DELETE', `${path}/expenses/entry-0003`, {}, y)
+  assert.equal((await call('PUT', `${path}/expenses/entry-0002`, { ...entry, amount: 10869.01, paid_by: Y.id }, y)).status, 200)
+  assert.equal((await call('PUT', path, { ...setup, members: book.members, removed: [Y.id] }, f)).status, 409)
+  assert.equal((await call('PUT', `${path}/start`, { start_date: '2025-09-05' }, x)).status, 404)
+  assert.equal((await call('PUT', `${path}/start`, { start_date: 'soon' }, y)).status, 400)
+  assert.equal((await call('PUT', `${path}/start`, { start_date: '2025-09-05' }, y)).status, 200)
+  assert.equal((await call('GET', path, null, y)).data.start_date, '2025-09-05')
   assert.equal((await call('PUT', path, { ...setup, name: 'Baltics', members: book.members }, y)).status, 200)
 
   assert.equal((await call('GET', '/api/rate?base=DKK&quote=TWD&date=2025-09-05', null, f)).data.rate, 4.7838)
@@ -85,6 +98,16 @@ test('two people share one book, outsiders are kept out, data survives a restart
   assert.equal(book.expenses.length, 2)
   assert.equal(book.expenses[0].home_time, '2025-09-06T02:30')
   assert.deepEqual(settle(book.members, book.expenses).transfers, [{ from: 'Y', to: 'F', amount: 88332 }])
+
+  const paid = { from: Y.id, to: F.id, amount: 88332 }
+  assert.equal((await call('PUT', `${path}/payments/payment-1`, paid, x)).status, 404)
+  assert.equal((await call('PUT', `${path}/payments/payment-1`, { ...paid, from: F.id }, y)).status, 400)
+  assert.equal((await call('PUT', `${path}/payments/payment-1`, { ...paid, amount: 1.5 }, y)).status, 400)
+  for (let i = 0; i < 2; i++) assert.equal((await call('PUT', `${path}/payments/payment-1`, paid, y)).status, 200)
+  assert.deepEqual((await call('GET', path, null, f)).data.payments, [{ id: 'payment-1', ...paid }])
+  assert.equal((await call('DELETE', `${path}/payments/payment-1`, {}, x)).status, 404)
+  assert.equal((await call('DELETE', `${path}/payments/payment-1`, {}, f)).status, 200)
+  assert.deepEqual((await call('GET', path, null, y)).data.payments, [])
 
   assert.equal((await call('DELETE', `${path}/expenses/entry-0002`, {}, x)).status, 404)
   assert.equal((await call('DELETE', `${path}/expenses/entry-0002`, {}, f)).status, 200)

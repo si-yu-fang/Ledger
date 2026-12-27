@@ -7,6 +7,25 @@ import { gunzipSync } from 'node:zlib'
 import { backUp, dump, restore } from '../backup.js'
 import { openDb } from '../db.js'
 
+test('a database and a backup from before start dates and several payers still open', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'ledger-'))
+  t.after(() => rmSync(dir, { recursive: true }))
+  let db = await openDb(join(dir, 'old.db'))
+  await db.sql(`INSERT INTO books (id, name) VALUES ('b1', 'Old')`)
+  await db.sql(`INSERT INTO expenses (book_id, id, name, paid_by) VALUES ('b1', 'entry-0001', 'Hotel', 'm1')`)
+  await db.sql('ALTER TABLE books DROP COLUMN start_date')
+  await db.sql('ALTER TABLE expenses DROP COLUMN payers')
+  const { payments, ...old } = await dump(db.sql)
+  await db.close()
+  db = await openDb(join(dir, 'old.db'))
+  assert.deepEqual(await db.sql('SELECT name, payers FROM expenses'), [{ name: 'Hotel', payers: null }])
+  await db.close()
+  const fresh = await openDb(join(dir, 'new.db'))
+  t.after(() => fresh.close())
+  await restore(fresh.sql, old)
+  assert.deepEqual(await fresh.sql('SELECT name, start_date FROM books'), [{ name: 'Old', start_date: null }])
+})
+
 test('a daily backup restores every book, member and entry exactly', async t => {
   const dir = mkdtempSync(join(tmpdir(), 'ledger-'))
   t.after(() => rmSync(dir, { recursive: true }))
@@ -18,10 +37,11 @@ test('a daily backup restores every book, member and entry exactly', async t => 
   const day = 864e5
 
   assert.equal(await backUp(from.sql, send, day), false)
-  await from.sql(`INSERT INTO books VALUES ('b1', '波羅的海 "trip"', 'trip', 'DKK', 'TWD', 'Asia/Taipei', '[{"name":"Food","split":null}]', '2026-12-25 01:02:03.456789')`)
+  await from.sql(`INSERT INTO books VALUES ('b1', '波羅的海 "trip"', 'trip', 'DKK', 'TWD', 'Asia/Taipei', '[{"name":"Food","split":null}]', '2026-12-25 01:02:03.456789', '2026-12-20')`)
   await from.sql(`INSERT INTO members VALUES ('m1', 'b1', 'F', 'f@example.com', 0), ('m2', 'b1', 'Y', NULL, 1)`)
   await from.sql(`INSERT INTO expenses VALUES ('b1', 'entry-0001', 'Hotel 旅館', 999999999999.99, 'DKK', 0.1::DOUBLE + 0.2::DOUBLE, 'Manual', NULL, 'm1', NULL,
-    '2025-09-05 20:30', 'Europe/Prague', '2025-09-06 02:30', 'Asia/Taipei', '2025-09-05 18:30', 'f@example.com')`)
+    '2025-09-05 20:30', 'Europe/Prague', '2025-09-06 02:30', 'Asia/Taipei', '2025-09-05 18:30', 'f@example.com', '{"m1":999999999999,"m2":0.99}')`)
+  await from.sql(`INSERT INTO payments VALUES ('b1', 'pay-0001', 'm2', 'm1', 88332, 1766700000000, 'f@example.com')`)
   await from.sql(`INSERT INTO sessions VALUES ('secret-token', 'f@example.com', 1)`)
 
   await assert.rejects(backUp(from.sql, async () => { throw new Error('mail is down') }, day))

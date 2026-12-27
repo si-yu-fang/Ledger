@@ -23,6 +23,10 @@ export async function openDb(path) {
     rate DOUBLE, rate_source VARCHAR, category VARCHAR, paid_by VARCHAR, owed_by VARCHAR,
     local_time TIMESTAMP, local_tz VARCHAR, home_time TIMESTAMP, home_tz VARCHAR, utc_time TIMESTAMP,
     updated_by VARCHAR, PRIMARY KEY (book_id, id))`)
+  await sql('ALTER TABLE books ADD COLUMN IF NOT EXISTS start_date VARCHAR')
+  await sql('ALTER TABLE expenses ADD COLUMN IF NOT EXISTS payers VARCHAR')
+  await sql(`CREATE TABLE IF NOT EXISTS payments (
+    book_id VARCHAR, id VARCHAR, from_id VARCHAR, to_id VARCHAR, amount BIGINT, paid_at BIGINT, updated_by VARCHAR, PRIMARY KEY (book_id, id))`)
   await sql(`CREATE TABLE IF NOT EXISTS sessions (token VARCHAR PRIMARY KEY, email VARCHAR, expires BIGINT)`)
   await sql(`CREATE TABLE IF NOT EXISTS rates (
     date VARCHAR, base VARCHAR, quote VARCHAR, rate DOUBLE, rate_date VARCHAR, PRIMARY KEY (date, base, quote))`)

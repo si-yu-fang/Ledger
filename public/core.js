@@ -11,6 +11,15 @@ export function split(total, weights) {
   return out
 }
 
+export function fillBlanks(total, typed) {
+  const rest = total - typed.reduce((a, c) => a + (c ?? 0), 0)
+  const blanks = split(Math.max(rest, 0), typed.map(c => c === null ? 1 : 0))
+  const parts = typed.map((c, i) => c ?? blanks[i])
+  return { parts, left: total - parts.reduce((a, c) => a + c, 0) }
+}
+
+export const payersOf = e => Object.keys(e.payers || { [e.paid_by]: 1 })
+
 export function settle(members, expenses) {
   const rows = members.map(m => ({ id: m.id, name: m.name, paid: 0, personal: 0 }))
   const byId = Object.fromEntries(rows.map(r => [r.id, r]))
@@ -19,7 +28,8 @@ export function settle(members, expenses) {
   for (const e of expenses) {
     const c = cents(e)
     total += c
-    byId[e.paid_by].paid += c
+    const payers = payersOf(e)
+    split(c, payers.map(id => e.payers?.[id] ?? 1)).forEach((part, i) => { byId[payers[i]].paid += part })
     if (e.owed_by) byId[e.owed_by].personal += c
     else shared += c
   }
@@ -30,19 +40,34 @@ export function settle(members, expenses) {
     r.net = r.paid - r.owes
   })
 
-  const open = rows.map(r => ({ id: r.id, name: r.name, net: r.net }))
+  const name = id => byId[id].name
+  return { total, shared, rows, transfers: pair(rows).map(t => ({ ...t, from: name(t.from), to: name(t.to) })) }
+}
+
+function pair(rows) {
+  const open = rows.map(r => ({ id: r.id, net: r.net }))
   const transfers = []
   for (;;) {
     open.sort((a, b) => a.net - b.net)
     const from = open[0]
     const to = open.at(-1)
     const amount = Math.min(-from.net, to.net)
-    if (amount <= 0) break
-    transfers.push({ from: from.name, to: to.name, amount })
+    if (amount <= 0) return transfers
+    transfers.push({ from: from.id, to: to.id, amount })
     from.net += amount
     to.net -= amount
   }
-  return { total, shared, rows, transfers }
+}
+
+export function track(rows, payments) {
+  const nets = rows.map(r => ({ id: r.id, net: r.net }))
+  for (let k = 0; ; k++) {
+    const later = payments.slice(k)
+    const plan = pair(nets).map(t => ({ ...t, paid: later.find(p => p.from === t.from && p.to === t.to && p.amount === t.amount)?.id }))
+    if (plan.filter(t => t.paid).length === later.length) return [...payments.slice(0, k).map(p => ({ ...p, paid: p.id })), ...plan]
+    nets.find(r => r.id === later[0].from).net += later[0].amount
+    nets.find(r => r.id === later[0].to).net -= later[0].amount
+  }
 }
 
 export function byCategory(expenses, categories, member) {

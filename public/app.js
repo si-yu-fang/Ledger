@@ -1,8 +1,9 @@
-import { cents, settle, byCategory, wall, toUtc } from './core.js'
+import { cents, settle, track, byCategory, wall, toUtc, payersOf, fillBlanks } from './core.js'
 
 const app = document.getElementById('app')
 const sheet = document.getElementById('sheet')
 const toastBox = document.getElementById('toast')
+const bar = document.getElementById('bar')
 const deviceTz = Intl.DateTimeFormat().resolvedOptions().timeZone
 const zones = [...new Set([deviceTz, ...Intl.supportedValuesOf('timeZone')])].sort()
 const currencies = Intl.supportedValuesOf('currency')
@@ -10,7 +11,7 @@ const starterCategories = () => [
   ...['Food', 'Drinks', 'Transport', 'Lodging', 'Sights', 'Shopping'].map(name => ({ name, split: null })),
   { name: 'Supermarket', split: { Food: 50, Drinks: 50 } }
 ]
-const state = { me: null, books: [], book: null, raw: '', scope: 'mine' }
+const state = { me: null, books: [], book: null, raw: '', scope: 'mine', order: localStorage.getItem('order') || 'time' }
 
 function h(tag, props, ...kids) {
   const el = document.createElement(tag)
@@ -48,7 +49,7 @@ async function api(method, path, body) {
 const num = n => n.toLocaleString('en', { minimumFractionDigits: 2, maximumFractionDigits: 2 })
 const money = c => num(c / 100)
 const signed = c => (c > 0 ? '+' : c < 0 ? '−' : '') + money(Math.abs(c))
-const dayName = d => new Date(d + 'T00:00Z').toLocaleDateString('en', { timeZone: 'UTC', weekday: 'short', day: 'numeric', month: 'short', year: 'numeric' })
+const shortDay = t => new Date(t + 'Z').toLocaleDateString('en-GB', { timeZone: 'UTC', day: 'numeric', month: 'short' })
 const field = (label, input) => h('label', null, h('span', null, label), input)
 const newId = () => [...crypto.getRandomValues(new Uint8Array(16))].map(b => b.toString(16).padStart(2, '0')).join('')
 
@@ -124,9 +125,22 @@ function booksView() {
         await start()
       } }, 'Sign out')),
     state.books.length
-      ? h('ul', { class: 'books' }, state.books.map(b => h('li', null, h('a', { href: '#' + b.id },
-        h('strong', null, b.name),
-        h('span', { class: 'soft' }, `${b.mode === 'trip' ? 'Trip' : 'Daily'}, ${b.members} ${b.members === 1 ? 'person' : 'people'}`)))))
+      ? h('div', { class: 'books' },
+        h('div', { class: 'cols soft small', 'aria-hidden': true }, h('span', null, 'Book'), h('span', null, 'Start date')),
+        h('ul', null, state.books.map(b => h('li', { class: 'cols' }, h('a', { href: '#' + b.id },
+          h('strong', null, b.name),
+          h('span', { class: 'soft small' }, `${b.mode === 'trip' ? 'Trip' : 'Daily'}, ${b.members} ${b.members === 1 ? 'person' : 'people'}`)),
+        h('input', { type: 'date', value: b.start_date || '', 'aria-label': `Start date of ${b.name}`, onchange: async e => {
+          try {
+            await api('PUT', `/books/${b.id}/start`, { start_date: e.target.value })
+            b.start_date = e.target.value
+            if (state.book?.id === b.id) Object.assign(state, { book: null, raw: '' })
+            toast('Start date saved')
+          } catch (err) {
+            e.target.value = b.start_date || ''
+            toast(err.message)
+          }
+        } })))))
       : h('p', null, 'Start a book for a trip or for daily spending. Books shared with your email show up here too.'),
     h('button', { class: 'primary', onclick: () => { location.hash = 'new' } }, 'New book'))
 }
@@ -140,6 +154,7 @@ function setupView(book) {
   }
   const error = h('p', { class: 'error', role: 'alert' })
   const name = h('input', { value: book?.name || '', required: true, maxlength: 80 })
+  const began = h('input', { type: 'date', value: book?.start_date || '' })
   const base = currencySelect(book?.currency || 'EUR', [book?.currency, 'EUR', 'TWD', 'DKK', 'PLN', 'CZK', 'HUF'], {})
   const target = currencySelect(book?.settle_currency || 'TWD', ['TWD', 'EUR', 'DKK'], { disabled: !!book })
   const tz = zoneSelect(book?.home_tz || deviceTz, {})
@@ -226,13 +241,14 @@ function setupView(book) {
     book ? null : h('fieldset', null, h('legend', null, 'Type'),
       choices('mode', [['trip', 'Trip'], ['daily', 'Daily']], draft.mode, v => { draft.mode = v; drawPeople() })),
     field('Name', name),
+    field('Start date (optional)', began),
     h('div', { class: 'two' }, field('Default currency', base), field('Settle in', target)),
     book ? h('p', { class: 'soft small' }, 'The settle currency is fixed once a book exists, because every saved rate converts to it.') : null,
     field('Home time zone', tz),
     people, cats, error,
     h('button', { class: 'primary', type: 'submit' }, book ? 'Save settings' : 'Create book')), error, async () => {
     const body = {
-      mode: draft.mode, name: name.value, currency: base.value, settle_currency: target.value, home_tz: tz.value,
+      mode: draft.mode, name: name.value, currency: base.value, settle_currency: target.value, home_tz: tz.value, start_date: began.value,
       members: draft.members, categories: draft.categories, removed: draft.removed
     }
     const { data } = await api(book ? 'PUT' : 'POST', book ? `/books/${book.id}` : '/books', body)
@@ -241,35 +257,68 @@ function setupView(book) {
     state.raw = ''
     if (book) {
       await refresh()
-      render()
+      location.hash = `${book.id}/entries`
     } else location.hash = data.id
   })
   return form
 }
 
-const inkOf = (book, id) => `who ink${book.members.findIndex(m => m.id === id) % 6}`
+const inkOf = (book, id) => `who ink${book.members.findIndex(m => m.id === id) % 10}`
 const person = (book, id) => h('span', { class: inkOf(book, id) }, book.members.find(m => m.id === id)?.name || '?')
 
 function entriesView(book) {
   if (!book.expenses.length) return h('section', { class: 'entries' }, h('h2', null, 'Nothing here yet'), h('p', null, 'Add the first thing someone paid for.'))
-  const days = Map.groupBy ? Map.groupBy(book.expenses, e => e.local_time.slice(0, 10)) : book.expenses.reduce((m, e) => {
-    const d = e.local_time.slice(0, 10)
-    return m.set(d, [...(m.get(d) || []), e])
-  }, new Map())
+  const list = state.order === 'spending' ? [...book.expenses].sort((a, b) => cents(b) - cents(a)) : book.expenses
   const several = book.members.length > 1
-  return h('section', { class: 'entries' }, [...days].sort((a, b) => b[0].localeCompare(a[0])).map(([day, list]) => h('div', { class: 'day' },
-    h('div', { class: 'between' }, h('h2', null, dayName(day)),
-      h('span', { class: 'num soft' }, `${money(list.reduce((a, e) => a + cents(e), 0))} ${book.settle_currency}`)),
+  return h('section', { class: 'entries' },
+    h('div', { class: 'list' }, h('div', { class: 'order', role: 'group', 'aria-label': 'Order by' }, h('span', { class: 'soft' }, 'Order by'),
+      choices('order', [['time', 'Time'], ['spending', 'Spending']], state.order, v => {
+        state.order = v
+        localStorage.setItem('order', v)
+        render()
+      })),
     h('ul', null, list.map(e => h('li', null, h('button', { class: 'entry', onclick: () => openEntry(e) },
       h('strong', null, e.name),
       h('strong', { class: 'num' }, `${num(e.amount)} ${e.currency}`),
-      h('span', { class: `small soft ${e.currency === book.settle_currency ? 'wide' : ''}` },
-        several ? [person(book, e.paid_by), ' paid for ', e.owed_by ? person(book, e.owed_by) : 'everyone', ', '] : null,
-        e.category || 'Uncategorized'),
-      e.currency === book.settle_currency ? null : h('span', { class: 'num small soft' }, `${money(cents(e))} ${book.settle_currency}`))))))))
+      h('span', { class: 'small soft' }, h('span', { class: 'date' }, shortDay(e.local_time)), ' ',
+        several ? payersOf(e).map((id, i) => [i ? ', ' : null, person(book, id)]) : null),
+      e.currency === book.settle_currency ? null : h('span', { class: 'num small soft' }, `${money(cents(e))} ${book.settle_currency}`)))))))
+}
+
+let marking = 0
+
+function transferView(book, t) {
+  const name = id => book.members.find(m => m.id === id).name
+  const box = h('input', { type: 'checkbox', checked: !!t.paid, 'aria-label': `${name(t.from)} paid ${name(t.to)} ${money(t.amount)} ${book.settle_currency}`, onchange: async () => {
+    const on = box.checked
+    const used = n => book.payments.some(p => p.id === `${t.from}_${t.to}_${t.amount}_${n}`)
+    let n = 0
+    while (used(n)) n++
+    const id = t.paid || `${t.from}_${t.to}_${t.amount}_${n}`
+    marking++
+    box.disabled = true
+    row.classList.toggle('paid', on)
+    row.classList.toggle('zap', on)
+    try {
+      await Promise.all([
+        api(on ? 'PUT' : 'DELETE', `/books/${book.id}/payments/${id}`, { from: t.from, to: t.to, amount: t.amount }),
+        new Promise(done => setTimeout(done, on ? 900 : 0))
+      ])
+    } catch (e) {
+      toast(e.message)
+      state.raw = ''
+    }
+    if (!--marking) await refresh().catch(e => toast(e.message))
+  } })
+  const row = h('li', { class: t.paid ? 'answer paid' : 'answer' }, h('div', { class: 'deal' },
+    h('span', null, `${name(t.from)} pays `), h('i'), h('span', null, `${name(t.to)} `),
+    h('div', { class: 'pay' }, h('span', { class: 'big' }, `${money(t.amount)} `, h('small', null, book.settle_currency)),
+      h('label', { class: 'tick' }, box, h('span', null, 'Paid')))))
+  return row
 }
 
 function settlementView(book, s) {
+  const transfers = track(s.rows, book.payments)
   const unit = book.settle_currency
   const n = book.members.length
   const line = (id, value) => [person(book, id), h('span', null, value)]
@@ -283,14 +332,14 @@ function settlementView(book, s) {
           h('span', { class: 'total' }, 'Total'), h('span', { class: 'total' }, money(s.total)))),
       h('li', null, h('h3', null, `2. Shared costs, divided by ${n}`),
         h('p', null, `${money(s.shared)} ÷ ${n} = ${money(Math.min(...s.rows.map(r => r.share)))} each`),
-        extra.length ? h('p', { class: 'small' }, `The uneven 0.01 goes to ${extra.map(r => r.name).join(' and ')}.`) : null),
+        extra.length ? h('p', { class: 'small' }, `The uneven 0.01 goes to ${new Intl.ListFormat('en').format(extra.map(r => r.name))}.`) : null),
       personal ? h('li', null, h('h3', null, '3. Add personal costs'),
-        s.rows.map(r => h('div', { class: 'sum' }, line(r.id, `${money(r.share)} + ${money(r.personal)} = ${money(r.owes)}`)))) : null,
+        s.rows.map(r => h('div', { class: 'step' }, line(r.id, `${money(r.share)} + ${money(r.personal)} = ${money(r.owes)}`)))) : null,
       h('li', null, h('h3', null, `${personal ? 4 : 3}. Paid minus owed`),
-        s.rows.map(r => h('div', { class: 'sum' }, line(r.id, `${money(r.paid)} − ${money(r.owes)} = ${signed(r.net)}`))))),
-    s.transfers.length
-      ? s.transfers.map(t => h('p', { class: 'answer' }, h('mark', null, `${t.from} pays ${t.to} ${money(t.amount)} ${unit}`)))
-      : h('p', { class: 'answer' }, h('mark', null, 'Nobody owes anything')))
+        s.rows.map(r => h('div', { class: 'step' }, line(r.id, `${money(r.paid)} − ${money(r.owes)} = ${signed(r.net)}`))))),
+    transfers.length
+      ? h('ul', { class: 'flows' }, transfers.map(t => transferView(book, t)))
+      : h('p', { class: 'answer' }, 'Nobody owes anything'))
 }
 
 function resultsView(book) {
@@ -304,7 +353,7 @@ function resultsView(book) {
   return h('section', { class: 'results' },
     several ? settlementView(book, s) : null,
     h('div', null, h('h2', null, 'What you actually spent'),
-      h('p', { class: 'big num' }, `${money(me.owes)} ${book.settle_currency}`),
+      h('p', { class: 'big' }, `${money(me.owes)} `, h('small', null, book.settle_currency)),
       several ? h('p', { class: 'soft num' }, `${money(me.personal)} personal + ${money(me.share)} share of shared costs`) : null),
     h('div', null, h('h2', null, 'Where it went'),
       several ? h('div', { class: 'cats' }, choices('scope', [['mine', 'You'], ['all', 'Everyone']], state.scope, v => { state.scope = v; render() })) : null,
@@ -324,12 +373,12 @@ function openEntry(entry) {
   const solo = book.members[0].id
   const d = entry ? { ...entry } : {
     id: newId(), name: '', currency: book.currency, category: null, rate: null, rate_source: null,
-    paid_by: several ? undefined : solo, owed_by: several ? undefined : solo,
+    paid_by: solo, owed_by: several ? undefined : solo,
     local_time: wall(new Date(), deviceTz), local_tz: deviceTz
   }
   const error = h('p', { class: 'error', role: 'alert' })
   const amount = h('input', { class: 'num', type: 'number', inputmode: 'decimal', min: '0.01', step: '0.01', required: true, value: entry ? d.amount : '', 'aria-label': 'Amount', placeholder: '0.00' })
-  const money3 = currencySelect(d.currency, [book.currency, target, ...book.expenses.map(e => e.currency)], { 'aria-label': 'Currency', onchange: () => { d.currency = money3.value; loadRate() } })
+  const money3 = currencySelect(d.currency, [book.currency, target, ...book.expenses.map(e => e.currency)], { 'aria-label': 'Currency', onchange: () => { d.currency = money3.value; loadRate(); drawParts() } })
   const name = h('input', { value: d.name, required: true, maxlength: 120 })
   const time = h('input', { type: 'datetime-local', value: d.local_time, required: true, onchange: () => {
     const moved = time.value.slice(0, 10) !== d.local_time.slice(0, 10)
@@ -345,6 +394,35 @@ function openEntry(entry) {
   const label = h('span')
   const rateBox = h('div', null, h('label', null, label, rate), note, refetch)
   let ask = 0
+
+  const toCents = v => v === '' ? null : Math.round(Number(v) * 100)
+  const paid = new Map(entry?.payers ? Object.entries(entry.payers).map(([id, v]) => [id, String(v)]) : entry || !several ? [[d.paid_by, '']] : [])
+  const payers = () => book.members.filter(m => paid.has(m.id))
+  const parts = () => fillBlanks(toCents(amount.value) || 0, payers().map(m => toCents(paid.get(m.id))))
+  const partsBox = h('div', { class: 'parts' })
+  const partsNote = h('p', { class: 'soft small num', 'aria-live': 'polite' })
+  const drawParts = () => {
+    const { parts: list, left } = parts()
+    partsBox.querySelectorAll('input').forEach((input, i) => { input.placeholder = (list[i] / 100).toFixed(2) })
+    partsNote.textContent = left > 0 ? `${money(left)} ${d.currency} still to assign` : left < 0 ? `${money(-left)} ${d.currency} too much`
+      : 'Leave one empty and it covers the rest.'
+  }
+  const drawPayers = () => {
+    partsBox.hidden = paid.size < 2
+    partsBox.replaceChildren(...payers().map(m => h('label', null, h('span', { class: inkOf(book, m.id) }, m.name),
+      h('input', { class: 'num', type: 'number', inputmode: 'decimal', min: '0.01', step: '0.01', value: paid.get(m.id), oninput: e => {
+        paid.set(m.id, e.target.value)
+        drawParts()
+      } }))), partsNote)
+    drawParts()
+  }
+  const payerPicks = () => h('div', { class: 'choices' }, book.members.map(m => h('label', null,
+    h('input', { type: 'checkbox', name: 'paid', checked: paid.has(m.id), onchange: e => {
+      if (e.target.checked) paid.set(m.id, '')
+      else paid.delete(m.id)
+      if (paid.size === 1) paid.set([...paid.keys()][0], '')
+      drawPayers()
+    } }), h('span', null, m.name))))
 
   const drawHome = () => {
     home.textContent = d.local_time ? `${wall(toUtc(d.local_time, d.local_tz), book.home_tz).replace('T', ' ')} in ${book.home_tz.replaceAll('_', ' ')}` : ''
@@ -373,7 +451,7 @@ function openEntry(entry) {
       if (turn === ask && d.rate_source !== 'Manual') drawRate(e.message)
     }
   }
-  amount.addEventListener('input', () => drawRate())
+  amount.addEventListener('input', () => { drawRate(); drawParts() })
 
   const people = book.members.map(m => [m.id, m.name])
   const names = book.categories.map(c => c.name)
@@ -383,7 +461,7 @@ function openEntry(entry) {
       h('button', { type: 'button', class: 'link', onclick: () => sheet.close() }, 'Cancel')),
     h('div', { class: 'two amount' }, amount, money3),
     field('What was it?', name),
-    several ? h('fieldset', null, h('legend', null, 'Who paid?'), choices('paid', people, d.paid_by, v => { d.paid_by = v })) : null,
+    several ? h('fieldset', null, h('legend', null, 'Who paid? Pick one or more'), payerPicks(), partsBox) : null,
     several ? h('fieldset', null, h('legend', null, 'Who was it for?'),
       choices('owed', [['', 'Everyone'], ...people], d.owed_by === null ? '' : d.owed_by, v => { d.owed_by = v || null })) : null,
     h('fieldset', null, h('legend', null, 'Category (optional)'),
@@ -404,10 +482,14 @@ function openEntry(entry) {
         }
       } }, 'Delete entry') : null,
       h('button', { class: 'primary', type: 'submit' }, 'Save entry'))), error, async () => {
-    if (d.paid_by === undefined) throw new Error('Choose who paid')
+    if (!paid.size) throw new Error('Choose who paid')
+    const who = payers().map(m => m.id)
+    const { parts: list, left } = parts()
+    if (who.length > 1 && left) throw new Error(`Payments must add up to ${money(toCents(amount.value))} ${d.currency}`)
+    if (who.length > 1 && list.some(c => c <= 0)) throw new Error('Each person who paid needs an amount')
     if (d.owed_by === undefined) throw new Error('Choose who it was for')
     await api('PUT', `/books/${book.id}/expenses/${d.id}`, {
-      ...d, name: name.value, amount: Number(amount.value), rate: Number(rate.value), rate_source: d.rate_source
+      ...d, paid_by: who[0], payers: who.length > 1 ? Object.fromEntries(who.map((id, i) => [id, list[i] / 100])) : null, name: name.value, amount: Number(amount.value), rate: Number(rate.value), rate_source: d.rate_source
     })
     sheet.close()
     toast('Entry saved')
@@ -416,19 +498,36 @@ function openEntry(entry) {
   sheet.replaceChildren(form)
   drawHome()
   drawRate()
+  drawPayers()
   if (!entry) loadRate()
   sheet.showModal()
   amount.focus()
 }
 
+const stops = ['setup', 'entries', 'result', 'add']
+const barLinks = [['setup', 'Settings'], ['entries', 'Entries', h('span', { class: 'wide' }, ' & Result')], ['result', 'Result']]
+  .map(([to, ...label]) => h('a', { 'data-to': to }, h('span', null, label)))
+bar.append(h('i'), ...barLinks, h('button', { 'data-to': 'add', onclick: () => { slide('add'); openEntry() } }, 'Add'))
+
+function slide(at) {
+  if (at === bar.dataset.at) return
+  bar.dataset.way = stops.indexOf(at) < stops.indexOf(bar.dataset.at) ? 'left' : 'right'
+  bar.dataset.at = at
+}
+
+function drawBar(book, tab) {
+  bar.hidden = !book
+  if (!book) return
+  for (const a of barLinks) {
+    a.href = `#${book.id}/${a.dataset.to}`
+    a.setAttribute('aria-current', a.dataset.to === tab ? 'page' : 'false')
+  }
+  slide(tab)
+}
+
 function bookView(book, tab) {
-  const link = (t, label, narrow) => h('a', {
-    href: `#${book.id}/${t}`, 'aria-current': tab === t && 'page', class: narrow && 'narrow'
-  }, label)
   return h('div', null,
     h('header', { class: 'top' }, h('div', null, h('h1', null, book.name), h('a', { href: '#books' }, 'All books'))),
-    h('nav', { class: 'bar' }, link('entries', 'Entries'), link('result', 'Results', true),
-      h('button', { class: 'primary', onclick: () => openEntry() }, 'Add'), link('setup', 'Settings')),
     h('main', { class: 'book', 'data-tab': tab },
       tab === 'setup' ? h('div', { class: 'page' }, setupView(book)) : [entriesView(book), resultsView(book)]))
 }
@@ -440,10 +539,16 @@ const route = () => {
 
 function render() {
   const { id, tab } = route()
+  drawBar(state.me && state.book?.id === id && state.book, tab)
   if (!state.me) return app.replaceChildren(loginView())
   if (id === 'new') return app.replaceChildren(h('main', { class: 'page' },
     h('div', { class: 'between' }, h('h1', null, 'New book'), h('a', { class: 'link', href: '#books' }, 'Cancel')), setupView()))
-  if (state.book?.id === id) return app.replaceChildren(bookView(state.book, tab))
+  if (state.book?.id === id) {
+    const scrolled = app.querySelector('.results')?.scrollTop
+    app.replaceChildren(bookView(state.book, tab))
+    if (scrolled) app.querySelector('.results').scrollTop = scrolled
+    return
+  }
   app.replaceChildren(booksView())
 }
 
@@ -497,8 +602,12 @@ async function start() {
 }
 
 const poll = () => {
-  if (!document.hidden && state.me && state.book?.id === route().id && !sheet.open) refresh().catch(() => {})
+  if (!document.hidden && state.me && state.book?.id === route().id && !sheet.open && !marking) refresh().catch(() => {})
 }
+let pressed
+sheet.addEventListener('pointerdown', e => { pressed = e.target })
+sheet.addEventListener('click', e => { if (e.target === sheet && pressed === sheet) sheet.close() })
+sheet.addEventListener('close', () => slide(route().tab))
 addEventListener('hashchange', go)
 document.addEventListener('visibilitychange', poll)
 setInterval(poll, 8000)

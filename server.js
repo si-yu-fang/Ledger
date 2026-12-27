@@ -45,6 +45,18 @@ const zone = v => {
     throw new Fail(400, `Unknown time zone: ${v}`)
   }
 }
+const startDate = v => {
+  if (!v) return null
+  need(/^\d{4}-\d\d-\d\d$/.test(v) && !isNaN(Date.parse(v)), 'Start date is not valid')
+  return v
+}
+const payerList = (v, amount, isMember) => {
+  if (!v) return null
+  const parts = Object.entries(v)
+  need(parts.length > 1 && parts.every(([m, a]) => isMember(m) && Number.isFinite(a) && a >= 0.01), 'Choose who paid, and how much')
+  need(parts.reduce((s, [, a]) => s + Math.round(a * 100), 0) === Math.round(amount * 100), `Payments must add up to ${amount.toFixed(2)}`)
+  return JSON.stringify(Object.fromEntries(parts.map(([m, a]) => [m, Math.round(a * 100) / 100])))
+}
 const categoryList = v => {
   need(Array.isArray(v) && v.length <= 60, 'Categories are invalid')
   const out = v.map(c => ({ name: text(c?.name, 'Category name', 40), split: c?.split || null }))
@@ -121,7 +133,7 @@ export async function createApp({ dbPath, allowed = [], sendCode, sendBackup, fe
   }
 
   const listBooks = ({ email }) => sql(
-    `SELECT id, name, mode, (SELECT count(*)::INTEGER FROM members m WHERE m.book_id = books.id) AS members
+    `SELECT id, name, mode, start_date, (SELECT count(*)::INTEGER FROM members m WHERE m.book_id = books.id) AS members
      FROM books WHERE id IN (SELECT book_id FROM members WHERE email = $1) ORDER BY created_at DESC`, [email])
 
   async function getBook({ params: [id], email }) {
@@ -130,7 +142,9 @@ export async function createApp({ dbPath, allowed = [], sendCode, sendBackup, fe
       `SELECT * EXCLUDE (book_id, local_time, home_time, utc_time), strftime(local_time, '%Y-%m-%dT%H:%M') AS local_time,
        strftime(home_time, '%Y-%m-%dT%H:%M') AS home_time
        FROM expenses WHERE book_id = $1 ORDER BY utc_time DESC, id`, [id])
-    book.expenses = expenses.map(e => ({ ...e, amount: Number(e.amount) }))
+    book.expenses = expenses.map(e => ({ ...e, amount: Number(e.amount), payers: JSON.parse(e.payers) }))
+    const payments = await sql('SELECT id, from_id AS "from", to_id AS "to", amount FROM payments WHERE book_id = $1 ORDER BY paid_at, id', [id])
+    book.payments = payments.map(p => ({ ...p, amount: Number(p.amount) }))
     return book
   }
 
@@ -141,6 +155,7 @@ export async function createApp({ dbPath, allowed = [], sendCode, sendBackup, fe
     const base = currency(body.currency)
     const tz = zone(body.home_tz)
     const categories = categoryList(body.categories)
+    const start = startDate(body.start_date)
     need(Array.isArray(body.members) && body.members.length && body.members.length <= 30, 'Add at least one person')
 
     const known = new Map((old?.members || []).map(m => [m.id, m]))
@@ -157,16 +172,16 @@ export async function createApp({ dbPath, allowed = [], sendCode, sendBackup, fe
     need(new Set(emails).size === emails.length, 'Two people have the same email')
     need(emails.includes(email), 'Keep your own email in this book, or you will lose access to it')
     for (const m of removed) {
-      const used = await sql('SELECT 1 AS x FROM expenses WHERE book_id = $1 AND (paid_by = $2 OR owed_by = $2) LIMIT 1', [id, m])
-      need(!used.length, `${known.get(m).name} is used in entries. Change those entries first`, 409)
+      const used = await sql('SELECT 1 AS x FROM expenses WHERE book_id = $1 AND (paid_by = $2 OR owed_by = $2 OR contains(payers, $2)) UNION ALL SELECT 1 FROM payments WHERE book_id = $1 AND (from_id = $2 OR to_id = $2) LIMIT 1', [id, m])
+      need(!used.length, `${known.get(m).name} is used in entries or paid transfers. Change those first`, 409)
     }
 
     if (old) {
-      await sql('UPDATE books SET name = $2, currency = $3, home_tz = $4, categories = $5 WHERE id = $1', [id, name, base, tz, categories])
+      await sql('UPDATE books SET name = $2, currency = $3, home_tz = $4, categories = $5, start_date = $6 WHERE id = $1', [id, name, base, tz, categories, start])
     } else {
       need(['trip', 'daily'].includes(body.mode), 'Choose Trip or Daily')
-      await sql(`INSERT INTO books (id, name, mode, currency, settle_currency, home_tz, categories) VALUES ($1, $2, $3, $4, $5, $6, $7)`,
-        [id, name, body.mode, base, currency(body.settle_currency), tz, categories])
+      await sql(`INSERT INTO books (id, name, mode, currency, settle_currency, home_tz, categories, start_date) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
+        [id, name, body.mode, base, currency(body.settle_currency), tz, categories, start])
     }
     for (const m of removed) await sql('DELETE FROM members WHERE id = $1 AND book_id = $2', [m, id])
     for (const [i, m] of members.entries()) {
@@ -174,6 +189,12 @@ export async function createApp({ dbPath, allowed = [], sendCode, sendBackup, fe
         ON CONFLICT (id) DO UPDATE SET name = excluded.name, email = excluded.email, position = excluded.position`, [m.id, id, m.name, m.email, i])
     }
     return { id }
+  }
+
+  async function saveStart({ params: [bookId], body, email }) {
+    await loadBook(bookId, email)
+    await sql('UPDATE books SET start_date = $2 WHERE id = $1', [bookId, startDate(body.start_date)])
+    return {}
   }
 
   async function saveExpense({ params: [bookId, id], body, email }) {
@@ -187,27 +208,46 @@ export async function createApp({ dbPath, allowed = [], sendCode, sendBackup, fe
     need(Number.isFinite(rate) && rate > 0 && rate < 1e9, `Enter the ${code} to ${book.settle_currency} rate`)
     const member = m => book.members.some(x => x.id === m)
     need(member(body.paid_by), 'Choose who paid')
+    const payers = payerList(body.payers, amount, member)
+    need(!payers || body.paid_by in body.payers, 'Choose who paid')
     need(body.owed_by === null || member(body.owed_by), 'Choose who it was for')
     need(/^\d{4}-\d\d-\d\dT\d\d:\d\d$/.test(body.local_time) && !isNaN(Date.parse(body.local_time + 'Z')), 'Enter a date and time')
     const tz = zone(body.local_tz)
     const utc = toUtc(body.local_time, tz)
     await sql(
       `INSERT INTO expenses VALUES ($1, $2, $3, $4::DECIMAL(18,2), $5, $6::DOUBLE, $7, $8, $9, $10,
-       $11::TIMESTAMP, $12, $13::TIMESTAMP, $14, $15::TIMESTAMP, $16)
+       $11::TIMESTAMP, $12, $13::TIMESTAMP, $14, $15::TIMESTAMP, $16, $17)
        ON CONFLICT (book_id, id) DO UPDATE SET name = excluded.name, amount = excluded.amount, currency = excluded.currency,
        rate = excluded.rate, rate_source = excluded.rate_source, category = excluded.category, paid_by = excluded.paid_by,
        owed_by = excluded.owed_by, local_time = excluded.local_time, local_tz = excluded.local_tz, home_time = excluded.home_time,
-       home_tz = excluded.home_tz, utc_time = excluded.utc_time, updated_by = excluded.updated_by`,
+       home_tz = excluded.home_tz, utc_time = excluded.utc_time, updated_by = excluded.updated_by, payers = excluded.payers`,
       [bookId, id, text(body.name, 'Name', 120), amount.toFixed(2), code, String(rate),
         same ? null : text(body.rate_source, 'Rate source'), body.category ? text(body.category, 'Category', 40) : null,
         body.paid_by, body.owed_by, body.local_time, tz, wall(utc, book.home_tz), book.home_tz,
-        utc.toISOString().slice(0, 19), email])
+        utc.toISOString().slice(0, 19), email, payers])
     return {}
   }
 
   async function deleteExpense({ params: [bookId, id], email }) {
     await loadBook(bookId, email)
     await sql('DELETE FROM expenses WHERE book_id = $1 AND id = $2', [bookId, id])
+    return {}
+  }
+
+  async function savePayment({ params: [bookId, id], body, email }) {
+    const book = await loadBook(bookId, email)
+    const member = m => book.members.some(x => x.id === m)
+    need(/^[\w-]{8,140}$/.test(id), 'Payment id is invalid')
+    need(member(body.from) && member(body.to) && body.from !== body.to, 'Choose who paid whom')
+    need(Number.isSafeInteger(body.amount) && body.amount > 0, 'Payment amount is invalid')
+    await sql('INSERT INTO payments VALUES ($1, $2, $3, $4, $5::BIGINT, $6::BIGINT, $7) ON CONFLICT DO NOTHING',
+      [bookId, id, body.from, body.to, String(body.amount), String(Date.now()), email])
+    return {}
+  }
+
+  async function deletePayment({ params: [bookId, id], email }) {
+    await loadBook(bookId, email)
+    await sql('DELETE FROM payments WHERE book_id = $1 AND id = $2', [bookId, id])
     return {}
   }
 
@@ -235,8 +275,11 @@ export async function createApp({ dbPath, allowed = [], sendCode, sendBackup, fe
     ['POST', /^\/api\/books$/, saveBook],
     ['GET', new RegExp(`^/api/books/${id}$`), getBook],
     ['PUT', new RegExp(`^/api/books/${id}$`), saveBook],
+    ['PUT', new RegExp(`^/api/books/${id}/start$`), saveStart],
     ['PUT', new RegExp(`^/api/books/${id}/expenses/${id}$`), saveExpense],
     ['DELETE', new RegExp(`^/api/books/${id}/expenses/${id}$`), deleteExpense],
+    ['PUT', new RegExp(`^/api/books/${id}/payments/${id}$`), savePayment],
+    ['DELETE', new RegExp(`^/api/books/${id}/payments/${id}$`), deletePayment],
     ['GET', /^\/api\/rate$/, getRate]
   ]
 

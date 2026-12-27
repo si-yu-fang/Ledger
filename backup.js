@@ -4,7 +4,7 @@ import { fileURLToPath } from 'node:url'
 import { gunzipSync, gzipSync } from 'node:zlib'
 import { openDb } from './db.js'
 
-const TABLES = { books: 'id', members: 'id', expenses: 'book_id, t.id' }
+const TABLES = { books: 'id', members: 'id', expenses: 'book_id, t.id', payments: 'book_id, t.id' }
 const DAY = 23.5 * 36e5
 
 export async function dump(sql) {
@@ -21,7 +21,7 @@ export async function restore(sql, data) {
     for (const table of Object.keys(TABLES)) {
       const columns = await sql(`SELECT column_name AS name, data_type AS type FROM information_schema.columns WHERE table_name = '${table}' ORDER BY ordinal_position`)
       const slots = columns.map((c, i) => `$${i + 1}::${c.type}`).join(', ')
-      for (const row of data[table]) await sql(`INSERT INTO ${table} VALUES (${slots})`, columns.map(c => row[c.name] ?? null))
+      for (const row of data[table] || []) await sql(`INSERT INTO ${table} VALUES (${slots})`, columns.map(c => row[c.name] ?? null))
     }
     await sql('COMMIT')
   } catch (e) {
