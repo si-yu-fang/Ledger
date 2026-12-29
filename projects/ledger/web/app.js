@@ -1,9 +1,10 @@
-import { cents, settle, track, byCategory, wall, toUtc, payersOf, fillBlanks } from './core.js'
+import { cents, settle, track, byCategory, wall, toUtc, payersOf, fillBlanks, checkReceipt } from './core.js'
 
 const app = document.getElementById('app')
 const sheet = document.getElementById('sheet')
 const toastBox = document.getElementById('toast')
 const bar = document.getElementById('bar')
+const dock = document.getElementById('dock')
 const deviceTz = Intl.DateTimeFormat().resolvedOptions().timeZone
 const zones = [...new Set([deviceTz, ...Intl.supportedValuesOf('timeZone')])].sort()
 const currencies = Intl.supportedValuesOf('currency')
@@ -11,7 +12,7 @@ const starterCategories = () => [
   ...['Food', 'Drinks', 'Transport', 'Lodging', 'Sights', 'Shopping'].map(name => ({ name, split: null })),
   { name: 'Supermarket', split: { Food: 50, Drinks: 50 } }
 ]
-const state = { me: null, books: [], book: null, raw: '', scope: 'mine', order: localStorage.getItem('ledger-order') || 'time' }
+const state = { me: null, readAt: null, admin: null, books: [], book: null, raw: '', scope: 'mine', order: localStorage.getItem('ledger-order') || 'time' }
 
 function h(tag, props, ...kids) {
   const el = document.createElement(tag)
@@ -26,10 +27,11 @@ function h(tag, props, ...kids) {
 }
 
 async function api(method, path, body) {
+  const photo = body instanceof Blob
   let res
   try {
     res = await fetch('/api/ledger' + path, {
-      method, headers: { 'Content-Type': 'application/json' }, body: method === 'GET' ? undefined : JSON.stringify(body || {})
+      method, headers: { 'Content-Type': photo ? body.type : 'application/json' }, body: method === 'GET' ? undefined : photo ? body : JSON.stringify(body || {})
     })
   } catch {
     throw new Error('No connection. Check your network and try again')
@@ -79,7 +81,9 @@ function submitting(form, error, work) {
     e.preventDefault()
     const button = form.querySelector('[type=submit]')
     if (button.disabled) return
+    const label = button.textContent
     button.disabled = true
+    button.textContent = button.dataset.busy || label
     error.textContent = ''
     try {
       await work()
@@ -87,43 +91,134 @@ function submitting(form, error, work) {
       error.textContent = err.message
     }
     button.disabled = false
+    button.textContent = label
   })
   return form
 }
 
-function loginView() {
-  const error = h('p', { class: 'error', role: 'alert' })
-  const email = h('input', { type: 'email', name: 'email', autocomplete: 'email', required: true })
-  const page = h('main', { class: 'page login' }, h('h1', null, 'Who paid, and who was it for?'))
-  const askEmail = submitting(h('form', null, field('Email', email), error,
-    h('button', { class: 'primary', type: 'submit' }, 'Email me a code')), error, async () => {
-    await api('POST', '/login', { email: email.value })
-    askEmail.replaceWith(askCode())
-    page.querySelector('[name=code]').focus()
-  })
-  const askCode = () => {
-    const bad = h('p', { class: 'error', role: 'alert' })
-    const code = h('input', { name: 'code', inputmode: 'numeric', autocomplete: 'one-time-code', maxlength: 6, required: true })
-    return submitting(h('form', null,
-      h('p', null, `If ${email.value} can sign in here, a 6-digit code is on its way.`),
-      field('Code', code), bad,
-      h('button', { class: 'primary', type: 'submit' }, 'Sign in'),
-      h('button', { class: 'link', type: 'button', onclick: () => render() }, 'Use another email')), bad, async () => {
-      await api('POST', '/verify', { email: email.value, code: code.value })
-      await start()
-    })
-  }
-  page.append(askEmail)
-  return page
+const CODE_LIFE = 10 * 60 * 1000
+const RESEND_AFTER = 30 * 1000
+const pending = {
+  read() {
+    try {
+      const kept = JSON.parse(localStorage.getItem('ledger-code'))
+      return Date.now() - kept.at < CODE_LIFE ? kept : null
+    } catch {
+      return null
+    }
+  },
+  save: (email, mailed) => localStorage.setItem('ledger-code', JSON.stringify({ email, mailed, at: Date.now() })),
+  clear: () => localStorage.removeItem('ledger-code')
 }
 
+async function sendCode(address) {
+  const email = address.trim().toLowerCase()
+  const { data } = await api('POST', '/login', { email })
+  pending.save(email, data.mailed)
+}
+
+function loginView() {
+  const sent = pending.read()
+  return h('main', { class: 'page login' }, h('h1', null, 'Who paid, and who was it for?'), sent ? codeForm(sent) : emailForm())
+}
+
+function showLogin(focus) {
+  app.replaceChildren(loginView())
+  app.querySelector(focus)?.focus()
+}
+
+function emailForm() {
+  const error = h('p', { class: 'error', role: 'alert' })
+  const email = h('input', { type: 'email', name: 'email', autocomplete: 'email', autocapitalize: 'none', spellcheck: 'false', required: true })
+  return submitting(h('form', null,
+    h('div', null, h('h2', null, 'Sign in'), h('p', { class: 'soft' }, 'We email you a 6-digit code. There is no password.')),
+    field('Email', email), error,
+    h('button', { class: 'primary', type: 'submit', 'data-busy': 'Sending…' }, 'Email me a code')), error, async () => {
+    await sendCode(email.value)
+    showLogin('[name=code]')
+  })
+}
+
+function codeForm({ email, mailed, at }) {
+  const error = h('p', { class: 'error', role: 'alert' })
+  const boxes = Array.from({ length: 6 }, () => h('i'))
+  const code = h('input', { name: 'code', inputmode: 'numeric', autocomplete: 'one-time-code', 'aria-label': '6-digit code', required: true, oninput: () => {
+    draw(code.value.replace(/\D/g, '').slice(0, 6))
+    if (code.value.length === 6) form.requestSubmit()
+  } })
+  const draw = digits => {
+    code.value = digits
+    boxes.forEach((box, i) => {
+      box.textContent = digits[i] || ''
+      box.classList.toggle('next', i === Math.min(digits.length, 5))
+    })
+  }
+  const again = h('button', { class: 'link', type: 'button', onclick: async () => {
+    again.disabled = true
+    error.textContent = ''
+    try {
+      await sendCode(email)
+      showLogin('[name=code]')
+      toast('New code sent')
+    } catch (e) {
+      error.textContent = e.message
+      again.disabled = false
+    }
+  } })
+  const count = () => {
+    const left = Math.ceil((at + RESEND_AFTER - Date.now()) / 1000)
+    again.disabled = left > 0
+    again.textContent = left > 0 ? `New code in ${left} s` : 'Send a new code'
+    if (left > 0) setTimeout(count, 1000)
+  }
+  const form = submitting(h('form', null,
+    h('div', null, h('h2', null, mailed ? 'Check your email' : 'Email is not set up yet'),
+      h('p', { class: 'soft' }, mailed
+        ? ['If ', h('b', null, email), ' can sign in here, a code is on its way. It works for 10 minutes. Look in your spam folder too.']
+        : ['The server cannot send email yet, so the code for ', h('b', null, email), ' is only in the server log.'])),
+    h('div', { class: 'code' }, code, h('div', { 'aria-hidden': 'true' }, boxes)), error,
+    h('button', { class: 'primary', type: 'submit', 'data-busy': 'Signing in…' }, 'Sign in'),
+    h('div', { class: 'between' }, again, h('button', { class: 'link', type: 'button', onclick: () => {
+      pending.clear()
+      showLogin('[name=email]')
+    } }, 'Use another email'))), error, async () => {
+    try {
+      await api('POST', '/verify', { email, code: code.value })
+    } catch (e) {
+      draw('')
+      code.focus()
+      throw e
+    }
+    pending.clear()
+    await start()
+  })
+  draw('')
+  count()
+  return form
+}
+
+function adminView(a) {
+  const n = a.waiting
+  const read = h('button', { type: 'button', class: 'plain', disabled: !n, onclick: async () => {
+    read.disabled = true
+    await api('POST', '/read-now').then(() => toast('Reading has started'), e => toast(e.message))
+  } }, 'Read now')
+  return h('section', { class: 'admin' }, h('h2', null, 'Admin'),
+    h('div', { class: 'between' }, h('p', null, n ? `${n} ${n === 1 ? 'receipt is' : 'receipts are'} waiting to be read` : 'No receipts are waiting',
+      h('span', { class: 'soft small' }, state.readAt ? `Read every night at ${state.readAt}` : 'Read as soon as they are added')), read),
+    h('p', null, a.drive ? 'Photos go to your Google Drive' : 'Photos stay on this server', a.drive ? null : h('span', { class: 'soft small' }, 'Google Drive is not connected yet')),
+    h('p', null, a.mail ? 'Sign-in codes are sent by email' : 'Sign-in codes are not emailed yet', a.mail ? null : h('span', { class: 'soft small' }, 'They are only written in the server log')))
+}
+
+const signOut = () => h('button', { class: 'link', onclick: async () => {
+  await api('POST', '/logout').catch(e => toast(e.message))
+  await start()
+} }, 'Sign out')
+
+const topBar = (title, action) => h('header', { class: 'top' }, h('div', null, h('h1', null, title), action))
+
 function booksView() {
-  return h('main', { class: 'page' },
-    h('div', { class: 'between' }, h('h1', null, 'Your books'),
-      h('button', { class: 'link', onclick: async () => {
-        await api('POST', '/logout').catch(e => toast(e.message))
-        await start()
-      } }, 'Sign out')),
+  return h('div', null, topBar('Your Books', signOut()), h('main', { class: 'book', 'data-tab': 'books' },
     state.books.length
       ? h('div', { class: 'books' },
         h('div', { class: 'cols soft small', 'aria-hidden': true }, h('span', null, 'Book'), h('span', null, 'Start date')),
@@ -142,7 +237,9 @@ function booksView() {
           }
         } })))))
       : h('p', null, 'Start a book for a trip or for daily spending. Books shared with your email show up here too.'),
-    h('button', { class: 'primary', onclick: () => { location.hash = 'new' } }, 'New book'))
+    h('button', { class: 'primary', onclick: () => { location.hash = 'new' } }, 'New book'),
+    state.admin ? adminView(state.admin) : null,
+    h('p', { class: 'soft small me' }, `Signed in as ${state.me}`)))
 }
 
 function setupView(book) {
@@ -238,14 +335,16 @@ function setupView(book) {
   drawCats()
 
   const form = submitting(h('form', { class: 'setup' },
-    book ? null : h('fieldset', null, h('legend', null, 'Type'),
-      choices('mode', [['trip', 'Trip'], ['daily', 'Daily']], draft.mode, v => { draft.mode = v; drawPeople() })),
-    field('Name', name),
-    field('Start date (optional)', began),
-    h('div', { class: 'two' }, field('Default currency', base), field('Settle in', target)),
-    book ? h('p', { class: 'soft small' }, 'The settle currency is fixed once a book exists, because every saved rate converts to it.') : null,
-    field('Home time zone', tz),
-    people, cats, error,
+    h('div', null,
+      book ? null : h('fieldset', null, h('legend', null, 'Type'),
+        choices('mode', [['trip', 'Trip'], ['daily', 'Daily']], draft.mode, v => { draft.mode = v; drawPeople() })),
+      field('Name', name),
+      field('Start date (optional)', began),
+      h('div', { class: 'two' }, field('Default currency', base), field('Settle in', target)),
+      book ? h('p', { class: 'soft small' }, 'The settle currency is fixed once a book exists, because every saved rate converts to it.') : null,
+      field('Home time zone', tz),
+      people),
+    cats, error,
     h('button', { class: 'primary', type: 'submit' }, book ? 'Save settings' : 'Create book')), error, async () => {
     const body = {
       mode: draft.mode, name: name.value, currency: base.value, settle_currency: target.value, home_tz: tz.value, start_date: began.value,
@@ -281,8 +380,35 @@ function entriesView(book) {
       h('strong', null, e.name),
       h('strong', { class: 'num' }, `${num(e.amount)} ${e.currency}`),
       h('span', { class: 'small soft' }, h('span', { class: 'date' }, shortDay(e.local_time)), ' ',
-        several ? payersOf(e).map((id, i) => [i ? ', ' : null, person(book, id)]) : null),
+        several ? payersOf(e).map((id, i) => [i ? ', ' : null, person(book, id)]) : null, receiptMark(e)),
       e.currency === book.settle_currency ? null : h('span', { class: 'num small soft' }, `${money(cents(e))} ${book.settle_currency}`)))))))
+}
+
+function receiptMark(e) {
+  const state = checkReceipt(e)?.state
+  if (!state || state === 'match' || state === 'total') return null
+  return h('span', { class: state === 'waiting' ? 'mark' : 'mark warn' }, state === 'waiting' ? 'Receipt waiting' : 'Check receipt')
+}
+
+function receiptView(book, e) {
+  const { state: is, found, off } = checkReceipt(e)
+  const r = e.receipt
+  const unit = r.currency || e.currency
+  const text = {
+    waiting: () => state.readAt ? `The items are read tonight at ${state.readAt} and compared with your total.` : 'The items are being read and will show up here soon.',
+    failed: () => 'This photo could not be read. Your total stays as it is.',
+    match: () => `The items add up to ${money(found)} ${unit}, the same as your total.`,
+    total: () => `The receipt says ${money(found)} ${unit}, the same as your total. No items could be read.`,
+    currency: () => `The receipt is in ${r.currency}, but this entry is in ${e.currency}.`,
+    off: () => `${r.items.length ? 'The items add up to' : 'The receipt says'} ${money(found)} ${unit}. That is ${money(Math.abs(off))} ${off > 0 ? 'more' : 'less'} than your total, so check both.`
+  }[is]()
+  return h('section', { class: 'receipt' }, h('h3', null, 'Receipt'),
+    h('p', { class: ['failed', 'off', 'currency'].includes(is) ? 'small warn' : 'small soft' }, text),
+    r.items.length ? h('ul', { class: 'num' }, r.items.map(i => h('li', null,
+      h('span', null, i.name, i.discount ? h('span', { class: 'soft small' }, `${money(Math.round(i.discount * 100))} off`) : null), h('span', null, num(i.amount))))) : null,
+    h('div', { class: 'links' },
+      h('a', { class: 'link', href: `/api/ledger/books/${book.id}/expenses/${e.id}/photo`, target: '_blank' }, 'Open photo'),
+      r.link ? h('a', { class: 'link', href: r.link, target: '_blank', rel: 'noopener noreferrer' }, 'Open in Google Drive') : null))
 }
 
 let marking = 0
@@ -364,6 +490,28 @@ function resultsView(book) {
           h('span', { class: 'num' }, `${money(c)} `, h('span', { class: 'soft' }, `${((c / total) * 100).toFixed(1)}%`))),
         h('div', { class: 'track' }, bar))
       }))))
+}
+
+async function shrink(file) {
+  const url = URL.createObjectURL(file)
+  try {
+    const picture = new Image()
+    picture.src = url
+    await picture.decode()
+    const scale = Math.min(1, 2200 / Math.max(picture.naturalWidth, picture.naturalHeight))
+    const canvas = h('canvas')
+    canvas.width = Math.round(picture.naturalWidth * scale)
+    canvas.height = Math.round(picture.naturalHeight * scale)
+    canvas.getContext('2d').drawImage(picture, 0, 0, canvas.width, canvas.height)
+    const small = await new Promise(done => canvas.toBlob(done, 'image/jpeg', 0.85))
+    canvas.width = canvas.height = 0
+    if (!small) throw new Error()
+    return small
+  } catch {
+    throw new Error('This file is not a photo the browser can open')
+  } finally {
+    URL.revokeObjectURL(url)
+  }
 }
 
 function openEntry(entry) {
@@ -453,12 +601,68 @@ function openEntry(entry) {
   }
   amount.addEventListener('input', () => { drawRate(); drawParts() })
 
+  const scanNote = h('p', { class: 'small', role: 'status' })
+  let scanned = null
+  const fillIn = found => {
+    const missing = []
+    const was = scanned ? scanned.was : d.local_time
+    if (scanned && name.value === scanned.shop) name.value = ''
+    if (scanned && d.local_time === scanned.time) d.local_time = scanned.was
+    if (scanned) amount.value = ''
+    if (found.amount) amount.value = found.amount
+    else missing.push('amount')
+    if (found.currency && currencies.includes(found.currency)) {
+      if (![...money3.options].some(o => o.value === found.currency)) money3.append(h('option', { value: found.currency }, found.currency))
+      money3.value = d.currency = found.currency
+    } else missing.push('currency')
+    const shop = found.shop && !name.value ? found.shop : null
+    if (shop) name.value = shop
+    if (found.date) d.local_time = `${found.date}T${found.time || d.local_time.slice(11)}`
+    else missing.push('date')
+    time.value = d.local_time
+    drawHome()
+    scanned = { shop, time: d.local_time, was }
+    drawParts()
+    loadRate()
+    scanNote.textContent = [
+      found.sure ? 'Filled in from the receipt. Check it before you save.' : found.amount ? 'Filled in, but the amount may be wrong. Compare it with the receipt.' : '',
+      missing.length ? `Not found: ${missing.join(', ')}.` : ''].filter(Boolean).join(' ')
+    scanNote.classList.toggle('warn', !found.sure || missing.length > 0)
+  }
+  const idle = state.readAt ? entry?.receipt ? 'Replace the receipt photo' : 'Add a receipt photo' : entry?.receipt ? 'Scan the receipt again' : 'Scan a receipt'
+  let photo = null
+  const camera = h('input', { type: 'file', accept: 'image/*', 'aria-label': idle, onchange: async () => {
+    const [file] = camera.files
+    camera.value = ''
+    if (!file) return
+    camera.disabled = true
+    scanLabel.textContent = state.readAt ? 'Preparing the photo…' : 'Reading the receipt…'
+    scanNote.textContent = ''
+    scanNote.classList.remove('warn')
+    try {
+      photo = await shrink(file)
+      if (state.readAt) scanNote.textContent = `Photo added. Enter your total and save. The items are read at ${state.readAt} and compared with it.`
+      else if (entry) scanNote.textContent = 'Photo added. Save to read its items.'
+      else {
+        const { data } = await api('POST', '/receipt', photo)
+        if (form.isConnected) fillIn(data)
+      }
+    } catch (e) {
+      scanNote.textContent = e.message
+      scanNote.classList.add('warn')
+    }
+    camera.disabled = false
+    scanLabel.textContent = photo ? 'Use another photo' : idle
+  } })
+  const scanLabel = h('span', null, idle)
+
   const people = book.members.map(m => [m.id, m.name])
   const names = book.categories.map(c => c.name)
   if (d.category && !names.includes(d.category)) names.push(d.category)
   const form = submitting(h('form', null,
     h('div', { class: 'between' }, h('h2', null, entry ? 'Edit entry' : 'New entry'),
       h('button', { type: 'button', class: 'link', onclick: () => sheet.close() }, 'Cancel')),
+    h('div', { class: 'scan' }, h('label', { class: 'plain' }, camera, scanLabel), scanNote),
     h('div', { class: 'two amount' }, amount, money3),
     field('What was it?', name),
     several ? h('fieldset', null, h('legend', null, 'Who paid? Pick one or more'), payerPicks(), partsBox) : null,
@@ -466,6 +670,7 @@ function openEntry(entry) {
       choices('owed', [['', 'Everyone'], ...people], d.owed_by === null ? '' : d.owed_by, v => { d.owed_by = v || null })) : null,
     h('fieldset', null, h('legend', null, 'Category (optional)'),
       choices('category', [['', 'None'], ...names.map(n => [n, n])], d.category || '', v => { d.category = v || null })),
+    entry?.receipt ? receiptView(book, entry) : null,
     rateBox,
     h('div', null, h('div', { class: 'people' }, field('Time there', time), field('Time zone there', tz)), home),
     error,
@@ -491,6 +696,11 @@ function openEntry(entry) {
     await api('PUT', `/books/${book.id}/expenses/${d.id}`, {
       ...d, paid_by: who[0], payers: who.length > 1 ? Object.fromEntries(who.map((id, i) => [id, list[i] / 100])) : null, name: name.value, amount: Number(amount.value), rate: Number(rate.value), rate_source: d.rate_source
     })
+    if (photo) {
+      await api('PUT', `/books/${book.id}/expenses/${d.id}/photo`, photo).catch(e => {
+        throw new Error(`The entry is saved, but its photo is not. ${e.message}`)
+      })
+    }
     sheet.close()
     toast('Entry saved')
     await refresh()
@@ -504,10 +714,11 @@ function openEntry(entry) {
   amount.focus()
 }
 
-const stops = ['setup', 'entries', 'result', 'add']
-const barLinks = [['setup', 'Settings'], ['entries', 'Entries', h('span', { class: 'wide' }, ' & Result')], ['result', 'Result']]
+const stops = ['setup', 'entries', 'result']
+const barLinks = [['books', 'All books'], ['setup', 'Settings'], ['entries', 'Entries', h('span', { class: 'wide' }, ' & Result')], ['result', 'Result']]
   .map(([to, ...label]) => h('a', { 'data-to': to }, h('span', null, label)))
-bar.append(h('i'), ...barLinks, h('button', { 'data-to': 'add', onclick: () => { slide('add'); openEntry() } }, 'Add'))
+bar.append(h('i'), ...barLinks)
+document.getElementById('add').onclick = () => openEntry()
 
 function slide(at) {
   if (at === bar.dataset.at) return
@@ -516,10 +727,10 @@ function slide(at) {
 }
 
 function drawBar(book, tab) {
-  bar.hidden = !book
+  dock.hidden = !book
   if (!book) return
   for (const a of barLinks) {
-    a.href = `#${book.id}/${a.dataset.to}`
+    a.href = a.dataset.to === 'books' ? '#books' : `#${book.id}/${a.dataset.to}`
     a.setAttribute('aria-current', a.dataset.to === tab ? 'page' : 'false')
   }
   slide(tab)
@@ -527,9 +738,9 @@ function drawBar(book, tab) {
 
 function bookView(book, tab) {
   return h('div', null,
-    h('header', { class: 'top' }, h('div', null, h('h1', null, book.name), h('a', { href: '#books' }, 'All books'))),
+    topBar(book.name, signOut()),
     h('main', { class: 'book', 'data-tab': tab },
-      tab === 'setup' ? h('div', { class: 'page' }, setupView(book)) : [entriesView(book), resultsView(book)]))
+      tab === 'setup' ? setupView(book) : [entriesView(book), resultsView(book)]))
 }
 
 const route = () => {
@@ -541,8 +752,8 @@ function render() {
   const { id, tab } = route()
   drawBar(state.me && state.book?.id === id && state.book, tab)
   if (!state.me) return app.replaceChildren(loginView())
-  if (id === 'new') return app.replaceChildren(h('main', { class: 'page' },
-    h('div', { class: 'between' }, h('h1', null, 'New book'), h('a', { class: 'link', href: '#books' }, 'Cancel')), setupView()))
+  if (id === 'new') return app.replaceChildren(h('div', null,
+    topBar('New Book', h('a', { class: 'link', href: '#books' }, 'Cancel')), h('main', { class: 'book' }, setupView())))
   if (state.book?.id === id) {
     const scrolled = app.querySelector('.results')?.scrollTop
     app.replaceChildren(bookView(state.book, tab))
@@ -577,18 +788,20 @@ async function go() {
   }
   if (id === 'books' && state.me) {
     render()
-    state.books = (await api('GET', '/me').catch(() => null))?.data.books || state.books
+    await api('GET', '/me').then(({ data }) => setMe(data), () => {})
     if (route().id !== 'books') return
   }
   render()
   scrollTo(0, 0)
 }
 
+const setMe = data => Object.assign(state, { books: data.books, readAt: data.read_at, admin: data.admin || null })
+
 async function start() {
   try {
     const { data } = await api('GET', '/me')
     state.me = data.email
-    state.books = data.books
+    setMe(data)
   } catch (e) {
     Object.assign(state, { me: null, book: null, raw: '' })
     if (e.status !== 401) {
@@ -607,7 +820,6 @@ const poll = () => {
 let pressed
 sheet.addEventListener('pointerdown', e => { pressed = e.target })
 sheet.addEventListener('click', e => { if (e.target === sheet && pressed === sheet) sheet.close() })
-sheet.addEventListener('close', () => slide(route().tab))
 addEventListener('hashchange', go)
 document.addEventListener('visibilitychange', poll)
 setInterval(poll, 8000)

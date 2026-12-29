@@ -7,7 +7,7 @@ from datetime import datetime, timezone
 
 from . import mail
 
-TABLES = {"books": "id", "members": "id", "expenses": "book_id, t.id", "payments": "book_id, t.id"}
+TABLES = {"books": "id", "members": "id", "expenses": "book_id, t.id", "payments": "book_id, t.id", "receipts": "book_id, t.id"}
 DAY = 23.5 * 36e5
 
 
@@ -49,11 +49,11 @@ def send_backup(date, books, entries, content):
     mail.send(
         mail.setting("BACKUP_TO"), f"Ledger backup {date}",
         f"{books} books, {entries} entries. Keep this email. The README explains how to restore the attached file.",
-        (f"ledger-{date}.json.gz", content))
+        attachment=(f"ledger-{date}.json.gz", content))
 
 
 def main():
-    from .router import database
+    from .photos import database
     from .store import Store
 
     store = Store()

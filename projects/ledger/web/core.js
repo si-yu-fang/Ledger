@@ -70,6 +70,17 @@ export function track(rows, payments) {
   }
 }
 
+export function checkReceipt(e) {
+  const r = e.receipt
+  if (!r) return null
+  if (r.state !== 'read') return { state: r.state }
+  const sum = r.items.reduce((a, i) => a + Math.round(i.amount * 100), 0)
+  const found = r.items.length ? sum : Math.round(r.amount * 100)
+  const other = r.currency && r.currency !== e.currency
+  const off = found - Math.round(e.amount * 100)
+  return { state: other ? 'currency' : off ? 'off' : r.items.length ? 'match' : 'total', found, off }
+}
+
 export function byCategory(expenses, categories, member) {
   const rules = new Map(categories.map(c => [c.name, c.split]))
   const shared = new Map()

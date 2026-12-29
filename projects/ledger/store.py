@@ -17,6 +17,9 @@ SCHEMA = [
     """create table if not exists payments (
         book_id varchar, id varchar, from_id varchar, to_id varchar, amount bigint, paid_at bigint, updated_by varchar,
         primary key (book_id, id))""",
+    """create table if not exists receipts (
+        book_id varchar, id varchar, photo varchar, state varchar, found varchar, drive_id varchar, link varchar,
+        added_at bigint, read_at bigint, updated_by varchar, primary key (book_id, id))""",
     "create table if not exists sessions (token varchar primary key, email varchar, expires bigint)",
     "create table if not exists rates (date varchar, base varchar, quote varchar, rate double, rate_date varchar, primary key (date, base, quote))",
     "create table if not exists backups (id integer primary key, hash varchar, sent_at bigint)",

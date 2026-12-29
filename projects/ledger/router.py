@@ -3,13 +3,11 @@ import hashlib
 import json
 import logging
 import math
-import os
 import secrets
 import time
 import urllib.request
 import uuid
 from contextlib import asynccontextmanager
-from pathlib import Path as Folder
 from threading import Lock
 from typing import Annotated
 
@@ -17,9 +15,10 @@ from fastapi import APIRouter, Depends, HTTPException, Path, Query, Request, Res
 from fastapi.exceptions import RequestValidationError
 from fastapi.routing import APIRoute
 
-from . import mail
+from . import drive, mail, photos
 from .backup import back_up, send_backup
 from .models import BookChange, Code, Currency, Expense, NewBook, Payment, SignIn, Start, cents, clean_email, matches
+from .photos import MAX_PHOTO, database
 from .store import Store, list_books, load_book
 from .times import days_ago, to_utc, wall
 
@@ -36,10 +35,6 @@ digest = lambda text: hashlib.sha256(text.encode()).hexdigest()
 now_ms = lambda: int(time.time() * 1000)
 
 
-def database():
-    return Folder(os.environ.get("DATA_DIR") or Folder(__file__).resolve().parent / ".runtime") / "ledger.duckdb"
-
-
 async def daily():
     while True:
         try:
@@ -52,19 +47,23 @@ async def daily():
 @asynccontextmanager
 async def lifespan(_):
     codes.clear()
+    photos.start()
     try:
         await asyncio.to_thread(store.open, database())
     except Exception:
         log.exception("The ledger is off, its database did not open")
-    if not mail.setting("ALLOWED_EMAILS"):
-        log.warning("LEDGER_ALLOWED_EMAILS is not set, so only people already in a book can sign in")
-    task = asyncio.create_task(daily()) if mail.ready() and mail.setting("BACKUP_TO") else None
+    if not allowed():
+        log.warning("LEDGER_ADMIN_EMAIL is not set, so only people already in a book can sign in")
+    tasks = [asyncio.create_task(photos.work(store))]
+    if mail.ready() and mail.setting("BACKUP_TO"):
+        tasks.append(asyncio.create_task(daily()))
     try:
         yield
     finally:
-        if task:
+        photos.stop()
+        for task in tasks:
             task.cancel()
-            await asyncio.gather(task, return_exceptions=True)
+        await asyncio.gather(*tasks, return_exceptions=True)
         await asyncio.to_thread(store.close)
 
 
@@ -83,10 +82,11 @@ class LedgerRoute(APIRoute):
 
         async def run(request: Request):
             if request.method != "GET":
-                if not request.headers.get("content-type", "").startswith("application/json"):
-                    raise HTTPException(415, "Expected JSON")
+                photo = request.method != "DELETE" and self.path.endswith(("/receipt", "/photo"))
+                if not request.headers.get("content-type", "").startswith("image/" if photo else "application/json"):
+                    raise HTTPException(415, "Expected a photo" if photo else "Expected JSON")
                 size = request.headers.get("content-length", "")
-                if not size.isdigit() or int(size) > MAX_BODY:
+                if not size.isdigit() or int(size) > (MAX_PHOTO if photo else MAX_BODY):
                     raise HTTPException(413, "Request is too large")
             try:
                 response = await handle(request)
@@ -119,8 +119,16 @@ def need(ok, message, status=400):
         raise HTTPException(status, message)
 
 
+def is_admin(email):
+    return email == clean_email(mail.setting("ADMIN_EMAIL"))
+
+
+def allowed():
+    return {clean_email(e) for e in f"{mail.setting('ADMIN_EMAIL')},{mail.setting('ALLOWED_EMAILS')}".split(",")} - {""}
+
+
 def may_sign_in(email):
-    if email in [clean_email(e) for e in mail.setting("ALLOWED_EMAILS").split(",")]:
+    if email in allowed():
         return True
     with store.work() as sql:
         return bool(sql("select 1 from members where email = $1 limit 1", email))
@@ -132,6 +140,14 @@ def set_cookie(request, response, value, age):
     response.set_cookie(COOKIE, value, max_age=age, path=path, httponly=True, samesite="lax", secure=https)
 
 
+def new_session(email):
+    token = secrets.token_urlsafe(32)
+    with store.work() as sql:
+        sql("delete from sessions where expires < $1", now_ms())
+        sql("insert into sessions values ($1, $2, $3)", digest(token), email, now_ms() + SESSION_DAYS * 86_400_000)
+    return token
+
+
 @router.post("/login")
 def login(body: SignIn):
     now = time.time()
@@ -140,17 +156,20 @@ def login(body: SignIn):
         for email in [e for e, c in codes.items() if c["expires"] < now]:
             del codes[email]
         old = codes.get(body.email)
+        if old and old["window"] < now:
+            old = None
         need(not old or old["sent"] < 3, "Too many codes requested. Try again in 10 minutes", 429)
         need(len(codes) < 200, "Too many sign-ins right now. Try again in 10 minutes", 429)
         codes[body.email] = {
-            "hash": digest(code), "tries": 0, "sent": old["sent"] + 1 if old else 1, "expires": old["expires"] if old else now + CODE_MINUTES * 60}
+            "hash": digest(code), "tries": 0, "expires": now + CODE_MINUTES * 60,
+            "sent": old["sent"] + 1 if old else 1, "window": old["window"] if old else now + CODE_MINUTES * 60}
     if may_sign_in(body.email):
         try:
             mail.send_code(body.email, code, CODE_MINUTES)
         except Exception as error:
             log.warning("Ledger email failed: %s", error)
-            raise HTTPException(502, "The code could not be emailed. Check the mail settings on the server") from None
-    return {}
+            raise HTTPException(502, "The code could not be emailed. Try again in a minute") from None
+    return {"mailed": mail.ready()}
 
 
 @router.post("/verify")
@@ -162,11 +181,7 @@ def verify(body: Code, request: Request, response: Response):
         entry["tries"] += 1
         need(secrets.compare_digest(entry["hash"], digest(body.code)) and allowed, "That code is not right")
         del codes[body.email]
-    token = secrets.token_urlsafe(32)
-    with store.work() as sql:
-        sql("delete from sessions where expires < $1", now_ms())
-        sql("insert into sessions values ($1, $2, $3)", digest(token), body.email, now_ms() + SESSION_DAYS * 86_400_000)
-    set_cookie(request, response, token, SESSION_DAYS * 86_400)
+    set_cookie(request, response, new_session(body.email), SESSION_DAYS * 86_400)
     return {"email": body.email}
 
 
@@ -181,7 +196,15 @@ def logout(_: Me, request: Request, response: Response):
 @router.get("/me")
 def me(email: Me):
     with store.work() as sql:
-        return {"email": email, "books": list_books(sql, email)}
+        found = {"email": email, "books": list_books(sql, email), "read_at": None if photos.at_once() else photos.plan()[0].strftime("%H:%M")}
+    return found | ({"admin": photos.status(store)} if is_admin(email) else {})
+
+
+@router.post("/read-now")
+def read_now(email: Me):
+    need(is_admin(email), "Only the admin can do this", 403)
+    photos.state["asked"] = now_ms()
+    return {}
 
 
 def people(change, old, email):
@@ -236,8 +259,13 @@ def get_book(book_id: str, email: Me):
             """select * exclude (book_id, home_time, utc_time) replace (amount::double as amount, strftime(local_time, '%Y-%m-%dT%H:%M') as local_time),
             strftime(home_time, '%Y-%m-%dT%H:%M') as home_time from expenses where book_id = $1 order by expenses.utc_time desc, id""", book_id)
         book["payments"] = sql('select id, from_id as "from", to_id as "to", amount from payments where book_id = $1 order by paid_at, id', book_id)
+        receipts = {r.pop("id"): r for r in sql("select id, state, found, link from receipts where book_id = $1", book_id)}
     for e in book["expenses"]:
         e["payers"] = json.loads(e["payers"] or "null")
+        r = receipts.get(e["id"])
+        found = json.loads(r["found"] or "{}") if r else {}
+        e["receipt"] = r and {
+            "state": r["state"], "link": r["link"] if is_admin(email) else None, "items": found.get("items", []), "amount": found.get("amount"), "currency": found.get("currency")}
     return book
 
 
@@ -289,7 +317,45 @@ def save_expense(book_id: str, entry_id: EntryId, body: Expense, email: Me):
 def delete_expense(book_id: str, entry_id: str, email: Me):
     with store.work() as sql:
         load_book(sql, book_id, email)
+        photos.forget(sql, book_id, entry_id)
         sql("delete from expenses where book_id = $1 and id = $2", book_id, entry_id)
+    return {}
+
+
+def keep_photo(book_id, entry_id, photo, email):
+    with store.work() as sql:
+        load_book(sql, book_id, email)
+        need(sql("select 1 from expenses where book_id = $1 and id = $2", book_id, entry_id), "Save the entry first", 404)
+        need(photo.startswith(b"\xff\xd8\xff"), "Expected a JPEG photo", 415)
+        need(photos.keep(sql, book_id, entry_id, photo, email), "There is no room for more photos on the server", 507)
+
+
+@router.put("/books/{book_id}/expenses/{entry_id}/photo")
+async def add_photo(book_id: str, entry_id: EntryId, email: Me, request: Request):
+    await asyncio.to_thread(keep_photo, book_id, entry_id, await request.body(), email)
+    return {}
+
+
+@router.get("/books/{book_id}/expenses/{entry_id}/photo")
+def show_photo(book_id: str, entry_id: str, email: Me):
+    with store.work() as sql:
+        load_book(sql, book_id, email)
+        found = photos.load(sql, book_id, entry_id)
+    need(found, "This entry has no photo", 404)
+    file, drive_id = found
+    try:
+        photo = drive.download(drive_id) if drive_id else file.read_bytes()
+    except Exception as error:
+        log.warning("A photo could not be opened: %s", error)
+        raise HTTPException(404, "This photo is not available right now") from None
+    return Response(photo, media_type="image/jpeg", headers={"X-Content-Type-Options": "nosniff"})
+
+
+@router.delete("/books/{book_id}/expenses/{entry_id}/photo")
+def remove_photo(book_id: str, entry_id: str, email: Me):
+    with store.work() as sql:
+        load_book(sql, book_id, email)
+        photos.forget(sql, book_id, entry_id)
     return {}
 
 
@@ -336,3 +402,22 @@ def rate(_: Me, base: Annotated[Currency, Query()], quote: Annotated[Currency, Q
         with store.work() as sql:
             sql("insert into rates values ($1, $2, $3, $4, $5) on conflict do nothing", date, base, quote, found["rate"], found["date"])
     return found
+
+
+def read_photo(photo):
+    need(photos.at_once(), "Receipts are read at night. Save the photo with an entry", 409)
+    need(photos.reader_lock.acquire(timeout=20), "Another receipt is being read. Try again in a moment", 503)
+    try:
+        found = photos.run_reader(photo)
+    except Exception as error:
+        log.warning("A receipt could not be read: %s", str(error)[:300])
+        raise HTTPException(422, "This photo could not be read. Enter it yourself") from None
+    finally:
+        photos.reader_lock.release()
+    need(found["amount"] or found["shop"], "No receipt found in this photo. Try again closer, or enter it yourself", 422)
+    return found
+
+
+@router.post("/receipt")
+async def receipt(_: Me, request: Request):
+    return await asyncio.to_thread(read_photo, await request.body())

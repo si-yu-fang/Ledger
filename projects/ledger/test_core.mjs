@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { settle, track, split, fillBlanks, byCategory, wall, toUtc } from './page/core.js'
+import { settle, track, split, fillBlanks, checkReceipt, byCategory, wall, toUtc } from './web/core.js'
 
 const F = { id: 'f', name: 'F' }
 const Y = { id: 'y', name: 'Y' }
@@ -90,4 +90,16 @@ test('time zones convert both ways', () => {
   assert.equal(toUtc('2025-09-05T10:00', 'Europe/Prague').toISOString(), '2025-09-05T08:00:00.000Z')
   assert.equal(wall(toUtc('2025-09-05T20:30', 'Europe/Prague'), 'Asia/Taipei'), '2025-09-06T02:30')
   assert.equal(toUtc('2026-01-01T00:30', 'Asia/Taipei').toISOString(), '2025-12-31T16:30:00.000Z')
+})
+
+test('the receipt is compared with the total', () => {
+  const items = [{ name: 'A', amount: 0.1 }, { name: 'B', amount: 0.2 }]
+  const check = (amount, receipt, currency = 'DKK') => checkReceipt({ amount, currency, receipt: receipt && { state: 'read', items, currency: 'DKK', ...receipt } })
+  assert.equal(check(1, null), null)
+  assert.deepEqual(check(0.3, { state: 'waiting' }), { state: 'waiting' })
+  assert.deepEqual(check(0.3, {}), { state: 'match', found: 30, off: 0 })
+  assert.deepEqual(check(1.3, {}), { state: 'off', found: 30, off: -100 })
+  assert.equal(check(0.3, {}, 'EUR').state, 'currency')
+  assert.equal(check(5, { items: [], amount: 5 }).state, 'total')
+  assert.equal(check(5, { items: [], amount: 6 }).off, 100)
 })

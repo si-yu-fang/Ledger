@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<meta http-equiv="Content-Security-Policy" content="default-src 'self'; base-uri 'none'; form-action 'self'">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; img-src 'self' blob:; base-uri 'none'; form-action 'self'">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta name="theme-color" content="#000000">
 <title>Trip and daily ledger</title>
@@ -15,7 +15,7 @@
 </head>
 <body>
 <div id="app"></div>
-<nav id="bar" class="bar" aria-label="Book" hidden></nav>
+<div id="dock" class="dock" hidden><nav id="bar" class="bar" aria-label="Book"></nav><button id="add" class="add" aria-label="Add entry"></button></div>
 <dialog id="sheet" aria-label="Entry"></dialog>
 <div id="toast" role="status"></div>
 </body>
