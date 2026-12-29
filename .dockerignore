@@ -1,5 +1,7 @@
-node_modules
-data
-.env*
-.claude
-test
+*
+!app.py
+!requirements.txt
+!projects
+**/__pycache__
+**/.runtime
+**/test_*
