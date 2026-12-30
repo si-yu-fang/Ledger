@@ -6,8 +6,6 @@ from zoneinfo import ZoneInfo
 
 from pydantic import AfterValidator, BaseModel, BeforeValidator, model_validator
 
-from .times import MINUTE
-
 
 def words(label, most=80):
     def check(value):
@@ -45,8 +43,8 @@ def is_date(value):
 
 def is_time(value):
     try:
-        if re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d", value, re.ASCII) and datetime.strptime(value, MINUTE).year >= 1900:
-            return value
+        if re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d(:\d\d\.\d{3})?", value, re.ASCII) and datetime.fromisoformat(value).year >= 1900:
+            return datetime.fromisoformat(value).isoformat(timespec="milliseconds")
     except (TypeError, ValueError):
         pass
     raise ValueError("Enter a date and time")
@@ -89,9 +87,13 @@ class Code(SignIn):
     code: Annotated[str, BeforeValidator(lambda v: str(v or "").strip())]
 
 
+Shares = dict[str, number("Enter shares from 0 to 1000", 0, 1000.001)]
+
+
 class Category(BaseModel):
     name: words("Category name", 40)
     split: dict[str, float] | None = None
+    shares: Shares | None = None
 
 
 class Member(BaseModel):
@@ -154,7 +156,8 @@ class Expense(BaseModel):
     category: str | None = None
     paid_by: str
     payers: dict[str, number("Choose who paid, and how much", 0.01, 1e12)] | None = None
-    owed_by: str | None
+    shares: Shares | None
+    reference: Annotated[str, BeforeValidator(lambda v: str(v or "").strip())] = ""
     local_time: Annotated[str, BeforeValidator(is_time)]
     local_tz: Zone
 
@@ -163,6 +166,12 @@ class Expense(BaseModel):
         self.category = (self.category or "").strip() or None
         if self.category and len(self.category) > 40:
             raise ValueError("Category must be 1 to 40 characters")
+        if len(self.reference) > 200:
+            raise ValueError("Reference must be 200 characters or less")
+        if self.shares is not None:
+            self.shares = {m: s for m, s in self.shares.items() if s}
+            if not self.shares:
+                raise ValueError("Choose who it was for")
         if self.payers is not None:
             if len(self.payers) < 2 or self.paid_by not in self.payers:
                 raise ValueError("Choose who paid, and how much")

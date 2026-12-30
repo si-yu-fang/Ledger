@@ -1,11 +1,11 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { settle, track, split, fillBlanks, checkReceipt, byCategory, wall, toUtc } from './web/core.js'
+import { settle, track, split, fillBlanks, checkReceipt, byCategory, wall, toUtc, stamp } from './web/core.js'
 
 const F = { id: 'f', name: 'F' }
 const Y = { id: 'y', name: 'Y' }
 const Z = { id: 'z', name: 'Z' }
-const spend = (paid_by, amount, extra = {}) => ({ paid_by, amount, rate: 1, owed_by: null, category: null, ...extra })
+const spend = (paid_by, amount, extra = {}) => ({ paid_by, amount, rate: 1, shares: null, category: null, ...extra })
 
 test('Baltic trip: Y pays F 883.32', () => {
   const s = settle([F, Y], [spend('f', 12635.65), spend('y', 10869.01)])
@@ -16,12 +16,12 @@ test('Baltic trip: Y pays F 883.32', () => {
 })
 
 test('personal spending is not shared', () => {
-  const s = settle([F, Y], [spend('y', 6000, { owed_by: 'y' }), spend('f', 100)])
+  const s = settle([F, Y], [spend('y', 6000, { shares: { y: 1 } }), spend('f', 100)])
   assert.deepEqual(s.transfers, [{ from: 'Y', to: 'F', amount: 5000 }])
 })
 
 test('paying for someone else is owed back in full', () => {
-  const s = settle([F, Y], [spend('f', 6.4, { owed_by: 'y' })])
+  const s = settle([F, Y], [spend('f', 6.4, { shares: { y: 1 } })])
   assert.deepEqual(s.transfers, [{ from: 'Y', to: 'F', amount: 640 }])
 })
 
@@ -42,7 +42,7 @@ test('several people can pay one entry', () => {
 })
 
 test('paid transfers stay put, and later entries only leave the difference', () => {
-  const list = [spend('f', 90), spend('y', 30), spend('y', 6, { owed_by: 'z' })]
+  const list = [spend('f', 90), spend('y', 30), spend('y', 6, { shares: { z: 1 } })]
   const { rows } = settle([F, Y, Z], list)
   const plan = track(rows, [])
   assert.equal(plan.length, 2)
@@ -77,12 +77,12 @@ test('category rules split an entry and totals match spending', () => {
   const list = [
     spend('f', 100, { category: 'Supermarket' }),
     spend('f', 33.33, { category: 'Food' }),
-    spend('y', 50, { owed_by: 'y', category: 'Shoes' }),
-    spend('y', 9, { owed_by: 'f' })
+    spend('y', 50, { shares: { y: 1 }, category: 'Shoes' }),
+    spend('y', 9, { shares: { f: 1 } })
   ]
-  assert.deepEqual(Object.fromEntries(byCategory(list, cats)), { Food: 8333, Drinks: 5000, Shoes: 5000, Uncategorized: 900 })
+  assert.deepEqual(Object.fromEntries(byCategory(list, cats, [F, Y])), { Food: 8333, Drinks: 5000, Shoes: 5000, Uncategorized: 900 })
   for (const r of settle([F, Y], list).rows) {
-    assert.equal(byCategory(list, cats, r).reduce((a, [, c]) => a + c, 0), r.owes)
+    assert.equal(byCategory(list, cats, [F, Y], r).reduce((a, [, c]) => a + c, 0), r.owes)
   }
 })
 
@@ -98,8 +98,32 @@ test('the receipt is compared with the total', () => {
   assert.equal(check(1, null), null)
   assert.deepEqual(check(0.3, { state: 'waiting' }), { state: 'waiting' })
   assert.deepEqual(check(0.3, {}), { state: 'match', found: 30, off: 0 })
+  assert.equal(check(0.45, { card_fee: 0.15 }).state, 'match')
   assert.deepEqual(check(1.3, {}), { state: 'off', found: 30, off: -100 })
   assert.equal(check(0.3, {}, 'EUR').state, 'currency')
-  assert.equal(check(5, { items: [], amount: 5 }).state, 'total')
-  assert.equal(check(5, { items: [], amount: 6 }).off, 100)
+  assert.equal(check(5, { items: [], total: 5 }).state, 'total')
+  assert.equal(check(5, { items: [], total: 6 }).off, 100)
+})
+
+test('set shares decide who owes how much', () => {
+  const s = settle([F, Y, Z], [spend('f', 90, { shares: { f: 2, y: 1 } }), spend('y', 30)])
+  assert.deepEqual(s.rows.map(r => [r.share, r.own, r.owes, r.net]), [[1000, 6000, 7000, 2000], [1000, 3000, 4000, -1000], [1000, 0, 1000, -1000]])
+  assert.deepEqual([s.total, s.shared], [12000, 3000])
+})
+
+test('uneven shares never lose a cent', () => {
+  const cats = [{ name: 'Food' }, { name: 'Drinks' }, { name: 'Supermarket', split: { Food: 50, Drinks: 50 } }]
+  const kinds = [null, { f: 1, y: 2 }, { f: 0.35, y: 0.65, z: 1 }, { z: 1 }, { f: 1, z: 7 }]
+  const list = Array.from({ length: 60 }, (_, i) => spend('fyz'[i % 3], (i * 37 % 101 + 1) / 7, { rate: 4.7208, shares: kinds[i % 5], category: ['Food', 'Supermarket', null][i % 3] }))
+  const s = settle([F, Y, Z], list)
+  assert.equal(s.rows.reduce((a, r) => a + r.owes, 0), s.total)
+  assert.equal(s.rows.reduce((a, r) => a + r.net, 0), 0)
+  assert.equal(byCategory(list, cats, [F, Y, Z]).reduce((a, [, c]) => a + c, 0), s.total)
+  for (const r of s.rows) assert.equal(byCategory(list, cats, [F, Y, Z], r).reduce((a, [, c]) => a + c, 0), r.owes)
+})
+
+test('the time label shows the place and its offset', () => {
+  assert.equal(stamp('2026-12-29T16:35:00.000', 'Europe/Copenhagen'), 'Copenhagen UTC+01:00 2026-12-29 16:35:00.000')
+  assert.equal(stamp('2026-07-01T08:05:09.123', 'America/St_Johns'), 'St Johns UTC-02:30 2026-07-01 08:05:09.123')
+  assert.equal(toUtc('2026-12-29T16:35:07.250', 'Europe/Copenhagen').toISOString(), '2026-12-29T15:35:07.250Z')
 })
