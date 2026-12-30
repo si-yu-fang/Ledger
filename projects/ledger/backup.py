@@ -25,6 +25,8 @@ def restore(sql, data):
         columns = sql("select column_name as name, data_type as type from information_schema.columns where table_name = $1 order by ordinal_position", table)
         slots = ", ".join(f"${i}::{c['type']}" for i, c in enumerate(columns, 1))
         for row in data.get(table, []):
+            if row.get("owed_by"):
+                row["shares"] = json.dumps({row["owed_by"]: 1})
             sql(f"insert into {table} values ({slots})", *[row.get(c["name"]) for c in columns])
 
 

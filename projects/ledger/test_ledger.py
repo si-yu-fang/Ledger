@@ -1,3 +1,5 @@
+import csv
+import io
 import json
 import re
 import ssl
@@ -10,6 +12,7 @@ from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
+import duckdb
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
@@ -105,7 +108,7 @@ def trip(f, sign_in):
     Trip.read = staticmethod(lambda: f.get(Trip.path).json())
     Trip.entry = {
         "name": "Hotel 旅館", "amount": 12635.65, "currency": "DKK", "rate": 0, "rate_source": None, "category": "Supermarket", "paid_by": Trip.F,
-        "payers": None, "owed_by": None, "local_time": "2025-09-05T20:30", "local_tz": "Europe/Prague"}
+        "payers": None, "shares": None, "reference": "", "local_time": "2025-09-05T20:30:00.000", "local_tz": "Europe/Prague"}
     return Trip
 
 
@@ -158,6 +161,13 @@ def test_too_many_codes(client):
         assert guest.post("/login", {"email": "f@example.com"}).status_code == 200
     refused(guest.post("/login", {"email": "f@example.com"}), 429)
     assert guest.post("/login", {"email": "x@example.com"}).status_code == 200
+
+
+def test_strangers_cannot_use_up_every_sign_in(client, sent, monkeypatch):
+    monkeypatch.setattr(ledger, "MAX_CODES", 3)
+    answers = [Person(client).post("/login", {"email": f"stranger{i}@example.com"}) for i in range(5)]
+    assert {(r.status_code, r.text) for r in answers} == {(200, '{"mailed":false}')} and len(ledger.codes) == 3
+    assert Person(client).post("/login", {"email": "f@example.com"}).status_code == 200 and "f@example.com" in sent
 
 
 def test_codes_run_out(client, sent, monkeypatch):
@@ -292,7 +302,7 @@ def test_bad_books_are_refused(f, change, words):
 def test_a_new_book_comes_back_as_it_was_entered(trip):
     book = trip.read()
     assert [(m["name"], m["email"]) for m in book["members"]] == [("F", "f@example.com"), ("Y", "y@example.com")]
-    assert book["categories"] == [{"name": "Food", "split": None}, {"name": "Drinks", "split": None}, {"name": "Supermarket", "split": {"Food": 50, "Drinks": 50}}]
+    assert book["categories"] == [{"name": "Food", "split": None, "shares": None}, {"name": "Drinks", "split": None, "shares": None}, {"name": "Supermarket", "split": {"Food": 50, "Drinks": 50}, "shares": None}]
     assert book["expenses"] == book["payments"] == [] and book["start_date"] == "2025-09-01"
 
 
@@ -316,7 +326,7 @@ def test_removing_people(trip):
     members = trip.read()["members"]
     remove = SETUP | {"members": members, "removed": [trip.Y]}
     entry = f"{trip.path}/expenses/entry-0001"
-    for used in ({"paid_by": trip.Y}, {"owed_by": trip.Y}, {"amount": 30, "payers": {trip.F: 20, trip.Y: 10}}):
+    for used in ({"paid_by": trip.Y}, {"shares": {trip.Y: 1}}, {"amount": 30, "payers": {trip.F: 20, trip.Y: 10}}):
         trip.f.put(entry, trip.entry | used)
         refused(trip.f.put(trip.path, remove | {"name": "Half saved"}), 409, "Y is used")
     trip.f.delete(entry)
@@ -345,7 +355,8 @@ def test_start_date(trip):
 BAD_ENTRIES = [
     ({"name": ""}, "Name must be"), ({"amount": 0}, "above zero"), ({"amount": -5}, "above zero"), ({"amount": "12"}, "above zero"), ({"amount": 1e12}, "above zero"),
     ({"amount": None}, "above zero"), ({"currency": "EUR"}, "Enter the EUR to DKK rate"), ({"currency": "EUR", "rate": -1, "rate_source": "Manual"}, "Enter the EUR"),
-    ({"currency": "EUR", "rate": 7.4, "rate_source": ""}, "Rate source"), ({"paid_by": "nobody"}, "Choose who paid"), ({"owed_by": "nobody"}, "Choose who it was for"),
+    ({"currency": "EUR", "rate": 7.4, "rate_source": ""}, "Rate source"), ({"paid_by": "nobody"}, "Choose who paid"), ({"shares": {"nobody": 1}}, "Choose who it was for"), ({"shares": {}}, "Choose who it was for"),
+    ({"shares": {"x": 0}}, "Choose who it was for"), ({"shares": {"x": -1}}, "shares from 0"), ({"reference": "x" * 201}, "200 characters"), ({"local_time": "2025-09-05T10:00:61.000"}, "date and time"),
     ({"local_time": "yesterday"}, "date and time"), ({"local_time": "2025-02-30T10:00"}, "date and time"), ({"local_tz": "Nowhere"}, "Unknown time zone"),
     ({"category": "x" * 41}, "Category"),
 ]
@@ -370,21 +381,66 @@ def test_an_entry_comes_back_as_it_was_entered(trip):
     trip.f.put(address, trip.entry | {"amount": 1})
     assert trip.y.put(address, trip.entry).status_code == 200
     [e] = trip.read()["expenses"]
-    assert {k: e[k] for k in ("name", "amount", "currency", "rate", "rate_source", "category", "paid_by", "payers", "owed_by", "local_time", "local_tz")} == trip.entry | {"rate": 1}
+    assert {k: e[k] for k in ("name", "amount", "currency", "rate", "rate_source", "category", "paid_by", "payers", "shares", "reference", "local_time", "local_tz")} == trip.entry | {"rate": 1}
     assert (e["home_time"], e["home_tz"], e["updated_by"]) == ("2025-09-06T02:30", "Asia/Taipei", "y@example.com")
 
 
 def test_foreign_money_and_several_payers(trip):
-    entry = trip.entry | {"amount": 0.3, "currency": "EUR", "rate": 7.4637, "rate_source": "Manual", "payers": {trip.F: 0.1, trip.Y: 0.2}, "owed_by": trip.Y}
+    entry = trip.entry | {"amount": 0.3, "currency": "EUR", "rate": 7.4637, "rate_source": "Manual", "payers": {trip.F: 0.1, trip.Y: 0.2}, "shares": {trip.F: 0, trip.Y: 1.5}}
     assert trip.f.put(f"{trip.path}/expenses/entry-0001", entry).status_code == 200
     [e] = trip.read()["expenses"]
-    assert (e["amount"], e["rate"], e["payers"], e["owed_by"]) == (0.3, 7.4637, entry["payers"], trip.Y)
+    assert (e["amount"], e["rate"], e["payers"], e["shares"]) == (0.3, 7.4637, entry["payers"], {trip.Y: 1.5})
 
 
 def test_newest_entry_is_first_in_real_time_not_local_time(trip):
     trip.f.put(f"{trip.path}/expenses/entry-taipei", trip.entry | {"local_time": "2025-09-05T21:00", "local_tz": "Asia/Taipei"})
     trip.f.put(f"{trip.path}/expenses/entry-prague", trip.entry | {"local_time": "2025-09-05T20:00"})
     assert [e["id"] for e in trip.read()["expenses"]] == ["entry-prague", "entry-taipei"]
+
+
+def test_who_saved_last_and_when(trip, monkeypatch):
+    address = f"{trip.path}/expenses/entry-0001"
+    for person, at in ((trip.f, 1_000), (trip.y, 2_000)):
+        monkeypatch.setattr(ledger, "now_ms", lambda: at)
+        assert person.put(address, trip.entry).status_code == 200
+    [e] = trip.read()["expenses"]
+    assert (e["created_at"], e["updated_at"], e["updated_by"]) == (1_000, 2_000, "y@example.com")
+
+
+def test_default_shares_of_a_category(trip):
+    members = trip.read()["members"]
+    change = SETUP | {"members": members, "categories": [{"name": "Food", "shares": {trip.F: 2, trip.Y: 1, "gone": 3}}, {"name": "Drinks", "shares": {"gone": 1}}]}
+    assert trip.f.put(trip.path, change).status_code == 200
+    assert [c["shares"] for c in trip.read()["categories"]] == [{trip.F: 2, trip.Y: 1}, None]
+    assert trip.f.put(trip.path, change | {"removed": [trip.Y]}).status_code == 200
+    assert trip.read()["categories"][0]["shares"] == {trip.F: 2}
+
+
+def test_the_download_has_one_row_per_entry(entry, monkeypatch):
+    f, first = entry.f, entry.entry | {"local_time": "2025-09-05T20:30:05.123", "reference": "=Order 7", "shares": {entry.F: 2, entry.Y: 1}}
+    monkeypatch.setenv("LEDGER_ADMIN_EMAIL", "f@example.com")
+    monkeypatch.setattr(photos, "due", lambda: 2**62)
+    monkeypatch.setattr(photos, "run_reader", lambda *_: FOUND | {"amount": 9.42, "currency": "DKK", "items": [*ITEMS, {"name": "CARD FEE", "amount": 1.67}]})
+    f.put(entry.at, first)
+    f.put(f"{entry.at}/photo")
+    photos.read_next(ledger.store)
+    f.put(f"{entry.path}/expenses/entry-0002", entry.entry | {
+        "name": "Taxi, late", "local_time": "2025-09-06T09:00", "local_tz": "Asia/Taipei", "currency": "EUR", "amount": 10, "rate": 7.4637, "rate_source": "Manual", "payers": {entry.F: 4, entry.Y: 6}})
+    late, row = f.get(f"{entry.path}/export.json").json()[::-1]
+    assert list(row) == [
+        "when", "time", "place", "id", "name", "who", "category", "price", "currency", "exchange_target_currency", "exchange_rate", "rate_source", "converted", "receipt", "link",
+        "reference", "created_at", "updated_at", "updated_by"]
+    assert (row["when"], row["time"], row["place"]) == ("Prague UTC+02:00 2025-09-05 20:30:05.123", "2025-09-05T20:30:05.123+02:00", "Europe/Prague")
+    assert row["who"] == {"F": {"paid": 7.75, "share": 2}, "Y": {"paid": 0, "share": 1}} and row["updated_by"] == "F" and row["reference"] == "=Order 7"
+    assert row["receipt"] == {"state": "read", "items": [{"name": "Gin", "amount": 5.0}, {"name": "Bread", "amount": 2.75}], "card_fee": 1.67, "total": 9.42, "currency": "DKK", "difference": 1.67}
+    assert late["who"] == {"F": {"paid": 4, "share": 1}, "Y": {"paid": 6, "share": 1}} and (late["converted"], late["exchange_target_currency"], late["receipt"]) == (74.64, "DKK", None)
+    a, b = csv.DictReader(io.StringIO(f.get(f"{entry.path}/export.csv").text))
+    assert (a["F share"], a["Y paid"], a["receipt_items"], a["card_fee"], a["difference"], a["reference"]) == ("2", "0", "Gin 5.00; Bread 2.75", "1.67", "1.67", "'=Order 7")
+    assert (b["name"], b["price"], b["receipt_state"]) == ("Taxi, late", "10", "")
+
+
+def test_an_empty_book_downloads_as_an_empty_file(trip):
+    assert trip.f.get(f"{trip.path}/export.json").json() == [] and trip.f.get(f"{trip.path}/export.csv").text == ""
 
 
 def test_deleting_an_entry(trip):
@@ -463,7 +519,7 @@ def test_a_photo_waits_for_the_night_and_is_then_read(entry, tmp_path, monkeypat
     assert not photos.read_next(ledger.store)
     monkeypatch.setattr(photos, "due", lambda: 2**62)
     assert photos.read_next(ledger.store) and not photos.read_next(ledger.store)
-    assert entry.receipt(entry.y) == {"state": "read", "link": None, "items": ITEMS, "amount": 7.75, "currency": "EUR"}
+    assert entry.receipt(entry.y) == {"state": "read", "link": None, "items": [{"name": "Gin", "amount": 5.0}, {"name": "Bread", "amount": 2.75}], "card_fee": None, "total": 7.75, "currency": "EUR"}
     shown = entry.y.get(f"{entry.at}/photo")
     assert (shown.content, shown.headers["content-type"], shown.headers["x-content-type-options"]) == (PHOTO, "image/jpeg", "nosniff")
 
@@ -526,7 +582,7 @@ def test_only_the_admin_can_start_reading(entry, monkeypatch):
     monkeypatch.setenv("LEDGER_ADMIN_EMAIL", "F@example.com")
     refused(entry.y.post("/read-now"), 403)
     assert "admin" not in entry.y.get("/me").json()
-    assert entry.f.get("/me").json()["admin"] == {"waiting": 1, "mail": False, "drive": False}
+    assert entry.f.get("/me").json()["admin"] == {"waiting": 1, "mail": False, "drive": False, "drive_failed": False, "backup_failed": False}
     assert not photos.read_next(ledger.store)
     assert entry.f.post("/read-now").status_code == 200
     assert photos.read_next(ledger.store) and entry.f.get("/me").json()["admin"]["waiting"] == 0
@@ -607,7 +663,7 @@ def test_the_night_shift_does_everything_by_itself(sent, google, monkeypatch):
         c.post(API + "/login", json={"email": "f@example.com"})
         f = Person(c, c.post(API + "/verify", json={"email": "f@example.com", "code": sent["f@example.com"]}).cookies[ledger.COOKIE])
         path = f"/books/{f.post('/books', SETUP).json()['id']}"
-        entry = {"name": "Bar", "amount": 7.75, "currency": "DKK", "paid_by": f.get(path).json()["members"][0]["id"], "owed_by": None, "local_time": "2025-09-05T20:30", "local_tz": "Europe/Prague"}
+        entry = {"name": "Bar", "amount": 7.75, "currency": "DKK", "paid_by": f.get(path).json()["members"][0]["id"], "shares": None, "local_time": "2025-09-05T20:30", "local_tz": "Europe/Prague"}
         f.put(f"{path}/expenses/entry-0001", entry)
         f.put(f"{path}/expenses/entry-0001/photo")
         for _ in range(200):
@@ -615,6 +671,33 @@ def test_the_night_shift_does_everything_by_itself(sent, google, monkeypatch):
                 break
             time.sleep(0.02)
         assert google.photo == PHOTO and f.get(path).json()["expenses"][0]["receipt"]["state"] == "read"
+
+
+def wait_for(ready):
+    for _ in range(200):
+        if ready():
+            return True
+        time.sleep(0.02)
+
+
+def test_the_admin_sees_when_drive_or_backup_fails(sent, google, monkeypatch):
+    def fail(*_):
+        raise OSError("mail is down")
+    monkeypatch.setattr(photos, "CHECK_SECONDS", 0.02)
+    monkeypatch.setattr(photos, "send_next", lambda _: drive.call(drive.FILES))
+    monkeypatch.setattr(ledger, "back_up", fail)
+    monkeypatch.setenv("LEDGER_SMTP_URL", "smtps://a:b@smtp.example.com")
+    monkeypatch.setenv("LEDGER_BACKUP_TO", "f@example.com")
+    google.broken = True
+    with TestClient(app):
+        assert wait_for(lambda: photos.state["drive_failed"] and photos.state["backup_failed"])
+        shown = photos.status(ledger.store)
+        assert shown["drive_failed"] and shown["backup_failed"]
+    monkeypatch.setattr(photos, "send_next", lambda _: False)
+    monkeypatch.setattr(ledger, "back_up", lambda *_: True)
+    with TestClient(app):
+        time.sleep(0.1)
+        assert not photos.state["drive_failed"] and not photos.state["backup_failed"]
 
 
 def test_a_reader_that_hangs_is_stopped(f, monkeypatch):
@@ -694,8 +777,9 @@ def full(tmp_path):
     with store.work() as sql:
         sql("""insert into books values ('b1', '波羅的海 "trip"', 'trip', 'DKK', 'TWD', 'Asia/Taipei', '[{"name":"Food","split":null}]', '2026-12-25 01:02:03.456789', '2026-12-20')""")
         sql("insert into members values ('m1', 'b1', 'F', 'f@example.com', 0), ('m2', 'b1', 'Y', null, 1)")
-        sql("""insert into expenses values ('b1', 'entry-0001', 'Hotel 旅館', 999999999999.99, 'DKK', 0.1::double + 0.2::double, 'Manual', null, 'm1', null,
-            '2025-09-05 20:30', 'Europe/Prague', '2025-09-06 02:30', 'Asia/Taipei', '2025-09-05 18:30', 'f@example.com', '{"m1": 999999999999, "m2": 0.99}')""")
+        sql("""insert into expenses values ('b1', 'entry-0001', 'Hotel 旅館', 999999999999.99, 'DKK', 0.1::double + 0.2::double, 'Manual', null, 'm1',
+            '2025-09-05 20:30', 'Europe/Prague', '2025-09-06 02:30', 'Asia/Taipei', '2025-09-05 18:30', 'f@example.com', '{"m1": 999999999999, "m2": 0.99}',
+            '{"m1": 2, "m2": 1}', 'Order 7', 1766700000123, 1766700000456)""")
         sql("insert into payments values ('b1', 'pay-0001', 'm2', 'm1', 88332, 1766700000000, 'f@example.com')")
         sql("insert into receipts values ('b1', 'entry-0001', 'x.jpg', 'read', '{\"items\": []}', 'file-1', 'https://drive.google.com/x', 1, 2, 'f@example.com')")
         sql("insert into sessions values ('secret-token', 'f@example.com', 1)")
@@ -758,6 +842,39 @@ def test_a_backup_from_before_the_newest_columns_still_restores(full, tmp_path):
         backup.restore(sql, old)
     assert (read(copy, "books")[0]["start_date"], read(copy, "expenses")[0]["payers"], read(copy, "payments")) == (None, None, [])
     copy.close()
+
+
+def test_a_backup_with_the_old_owed_by_restores_as_shares(full, tmp_path):
+    with full.work() as sql:
+        old = backup.dump(sql)
+    for name in ("shares", "reference", "created_at", "updated_at"):
+        del old["expenses"][0][name]
+    old["expenses"][0]["owed_by"] = "m2"
+    copy = Store()
+    copy.open(tmp_path / "b.duckdb")
+    with copy.work() as sql:
+        backup.restore(sql, old)
+    [e] = read(copy, "expenses")
+    assert (json.loads(e["shares"]), e["reference"], e["created_at"]) == ({"m2": 1}, None, None)
+    copy.close()
+
+
+def test_an_older_database_is_upgraded_once(tmp_path):
+    file = tmp_path / "old.duckdb"
+    with duckdb.connect(str(file)) as con:
+        con.execute("""create table expenses (
+            book_id varchar, id varchar, name varchar, amount decimal(18,2), currency varchar, rate double, rate_source varchar,
+            category varchar, paid_by varchar, owed_by varchar, local_time timestamp, local_tz varchar, home_time timestamp,
+            home_tz varchar, utc_time timestamp, updated_by varchar, payers varchar, primary key (book_id, id))""")
+        for entry, owed in (("a", None), ("b", "m2")):
+            con.execute("insert into expenses values ('b1', $1, 'Bar', 7.75, 'DKK', 1, null, 'Food', 'm1', $2, '2025-09-05 20:30', 'Europe/Prague', '2025-09-06 02:30', 'Asia/Taipei', '2025-09-05 18:30', 'f@example.com', null)", [entry, owed])
+    for _ in range(2):
+        store = Store()
+        store.open(file)
+        rows = read(store, "expenses")
+        store.close()
+        assert [json.loads(r["shares"] or "null") for r in rows] == [None, {"m2": 1}] and "owed_by" not in rows[0]
+        assert [(r["name"], str(r["amount"]), r["paid_by"], r["category"]) for r in rows] == [("Bar", "7.75", "m1", "Food")] * 2
 
 
 def test_restore_command(full, tmp_path, monkeypatch, capsys):
@@ -857,7 +974,9 @@ def test_the_page_is_served_at_its_own_address(client):
     page = client.get(original.PATH + "/")
     assert page.status_code == 200 and '<div id="app">' in page.text
     for file in re.findall(r'(?:src|href)="([^"]+)"', page.text):
-        assert client.get(f"{original.PATH}/{file}").status_code == 200, file
+        answer = client.get(f"{original.PATH}/{file}")
+        assert (answer.status_code, answer.headers["cache-control"]) == (200, "no-cache"), file
+        assert client.get(f"{original.PATH}/{file}", headers={"if-none-match": answer.headers["etag"]}).status_code == 304
     for private in ("router.py", "../router.py", "..%2frouter.py", ".runtime/ledger.duckdb"):
         assert client.get(f"{original.PATH}/{private}").status_code == 404, private
 

@@ -12,8 +12,9 @@ SCHEMA = [
     "create table if not exists members (id varchar primary key, book_id varchar, name varchar, email varchar, position integer)",
     """create table if not exists expenses (
         book_id varchar, id varchar, name varchar, amount decimal(18,2), currency varchar, rate double, rate_source varchar,
-        category varchar, paid_by varchar, owed_by varchar, local_time timestamp, local_tz varchar, home_time timestamp,
-        home_tz varchar, utc_time timestamp, updated_by varchar, payers varchar, primary key (book_id, id))""",
+        category varchar, paid_by varchar, local_time timestamp, local_tz varchar, home_time timestamp,
+        home_tz varchar, utc_time timestamp, updated_by varchar, payers varchar,
+        shares varchar, reference varchar, created_at bigint, updated_at bigint, primary key (book_id, id))""",
     """create table if not exists payments (
         book_id varchar, id varchar, from_id varchar, to_id varchar, amount bigint, paid_at bigint, updated_by varchar,
         primary key (book_id, id))""",
@@ -24,6 +25,17 @@ SCHEMA = [
     "create table if not exists rates (date varchar, base varchar, quote varchar, rate double, rate_date varchar, primary key (date, base, quote))",
     "create table if not exists backups (id integer primary key, hash varchar, sent_at bigint)",
 ]
+
+NEW_COLUMNS = {"shares": "varchar", "reference": "varchar", "created_at": "bigint", "updated_at": "bigint"}
+
+
+def upgrade(con):
+    for name, kind in NEW_COLUMNS.items():
+        con.execute(f"alter table expenses add column if not exists {name} {kind}")
+    if con.execute("select 1 from information_schema.columns where table_name = 'expenses' and column_name = 'owed_by'").fetchone():
+        for book_id, entry_id, member in con.execute("select book_id, id, owed_by from expenses where owed_by is not null and shares is null").fetchall():
+            con.execute("update expenses set shares = $3 where book_id = $1 and id = $2", [book_id, entry_id, json.dumps({member: 1})])
+        con.execute("alter table expenses drop column owed_by")
 
 
 class Store:
@@ -37,6 +49,7 @@ class Store:
             self.con = duckdb.connect(str(path), config={"threads": 1, "memory_limit": "96MB"})
             for statement in SCHEMA:
                 self.con.execute(statement)
+            upgrade(self.con)
 
     def close(self):
         with self.lock:

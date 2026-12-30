@@ -1,4 +1,4 @@
-import { cents, settle, track, byCategory, wall, toUtc, payersOf, fillBlanks, checkReceipt } from './core.js'
+import { cents, settle, track, byCategory, wall, toUtc, stamp, split, payersOf, fillBlanks, checkReceipt } from './core.js'
 
 const app = document.getElementById('app')
 const sheet = document.getElementById('sheet')
@@ -24,6 +24,12 @@ function h(tag, props, ...kids) {
     else el.setAttribute(k, v === true ? '' : v)
   }
   return el
+}
+
+function ring() {
+  const box = h('template')
+  box.innerHTML = `<svg class="ring" aria-hidden="true">${'<rect width="100%" height="100%" rx="23" pathLength="100"/>'.repeat(4)}</svg>`
+  return box.content
 }
 
 async function api(method, path, body) {
@@ -206,8 +212,10 @@ function adminView(a) {
   return h('section', { class: 'admin' }, h('h2', null, 'Admin'),
     h('div', { class: 'between' }, h('p', null, n ? `${n} ${n === 1 ? 'receipt is' : 'receipts are'} waiting to be read` : 'No receipts are waiting',
       h('span', { class: 'soft small' }, state.readAt ? `Read every night at ${state.readAt}` : 'Read as soon as they are added')), read),
-    h('p', null, a.drive ? 'Photos go to your Google Drive' : 'Photos stay on this server', a.drive ? null : h('span', { class: 'soft small' }, 'Google Drive is not connected yet')),
-    h('p', null, a.mail ? 'Sign-in codes are sent by email' : 'Sign-in codes are not emailed yet', a.mail ? null : h('span', { class: 'soft small' }, 'They are only written in the server log')))
+    h('p', null, a.drive ? 'Photos go to your Google Drive' : 'Photos stay on this server', a.drive ? null : h('span', { class: 'soft small' }, 'Google Drive is not connected yet'),
+      a.drive_failed ? h('span', { class: 'warn small' }, 'The last photo could not be sent. The server tries again every hour.') : null),
+    h('p', null, a.mail ? 'Sign-in codes are sent by email' : 'Sign-in codes are not emailed yet', a.mail ? null : h('span', { class: 'soft small' }, 'They are only written in the server log'),
+      a.backup_failed ? h('span', { class: 'warn small' }, 'The last backup email could not be sent. The server tries again every hour.') : null))
 }
 
 const signOut = () => h('button', { class: 'link', onclick: async () => {
@@ -279,7 +287,30 @@ function setupView(book) {
         drawPeople()
         people.querySelector('li:last-child input').focus()
       } }, 'Add one')),
-      h('p', { class: 'soft small' }, 'Anyone with an email here can sign in and edit this book. Shared costs are split equally between everyone listed, including costs already entered.'))
+      h('p', { class: 'soft small' }, 'Anyone with an email here can sign in and edit this book. Entries for Everyone are split equally between all people listed, including entries already saved.'))
+  }
+
+  const defaultShares = () => {
+    const saved = draft.members.filter(m => m.id)
+    if (saved.length < 2) return []
+    const set = draft.categories.filter(c => c.shares)
+    const pick = h('select', null, draft.categories.map(c => h('option', { value: c.name }, c.name)))
+    const inputs = saved.map(m => [m, h('input', { class: 'num', type: 'number', inputmode: 'decimal', min: 0, max: 1000, step: 'any', value: 1 })])
+    const save = () => {
+      const shares = Object.fromEntries(inputs.map(([m, i]) => [m.id, Number(i.value)]).filter(([, v]) => v > 0))
+      if (!Object.keys(shares).length) return toast('Give at least one person a share')
+      draft.categories.find(c => c.name === pick.value).shares = shares
+      drawCats()
+    }
+    return [h('h3', null, 'Default shares'),
+      h('p', { class: 'soft small' }, 'Filled in when you pick the category. You can still change it in each entry.'),
+      set.length ? h('ul', { class: 'rules' }, set.map(c => h('li', null,
+        h('span', null, h('strong', null, c.name), ' ', saved.map(m => `${m.name} ${c.shares[m.id] || 0}`).join(', ')),
+        h('button', { type: 'button', class: 'remove', 'aria-label': `Remove default shares of ${c.name}`, onclick: () => { c.shares = null; drawCats() } }, '×')))) : '',
+      draft.categories.length ? h('details', null, h('summary', { class: 'link' }, 'Set default shares'),
+        h('div', { class: 'people' }, field('Category', pick),
+          h('div', { class: 'parts' }, inputs.map(([m, i]) => h('label', null, h('span', null, m.name), i))),
+          h('div', null, h('button', { type: 'button', class: 'plain', onclick: save }, 'Set shares')))) : '']
   }
 
   const drawCats = () => {
@@ -329,7 +360,8 @@ function setupView(book) {
       h('details', null, h('summary', { class: 'link' }, 'Add a split rule'),
         h('div', { class: 'people' }, field('Rule name', ruleName),
           h('div', { class: 'percents' }, percents.map(([n, i]) => h('label', null, h('span', null, `${n} %`), i))),
-          sum, h('div', null, h('button', { type: 'button', class: 'plain', onclick: addRule }, 'Add rule')))))
+          sum, h('div', null, h('button', { type: 'button', class: 'plain', onclick: addRule }, 'Add rule')))),
+      ...defaultShares())
   }
   drawPeople()
   drawCats()
@@ -394,21 +426,22 @@ function receiptView(book, e) {
   const { state: is, found, off } = checkReceipt(e)
   const r = e.receipt
   const unit = r.currency || e.currency
+  const photo = h('img', { alt: 'Receipt', onerror: () => photo.replaceWith(h('p', { class: 'small warn' }, 'This photo is not available right now')) })
   const text = {
     waiting: () => state.readAt ? `The items are read tonight at ${state.readAt} and compared with your total.` : 'The items are being read and will show up here soon.',
     failed: () => 'This photo could not be read. Your total stays as it is.',
     match: () => `The items add up to ${money(found)} ${unit}, the same as your total.`,
     total: () => `The receipt says ${money(found)} ${unit}, the same as your total. No items could be read.`,
     currency: () => `The receipt is in ${r.currency}, but this entry is in ${e.currency}.`,
-    off: () => `${r.items.length ? 'The items add up to' : 'The receipt says'} ${money(found)} ${unit}. That is ${money(Math.abs(off))} ${off > 0 ? 'more' : 'less'} than your total, so check both.`
+    off: () => `${r.items.length ? 'The items add up to' : 'The receipt says'} ${money(found)} ${unit}. That is ${money(Math.abs(off))} ${off > 0 ? 'more' : 'less'} than your total. Your total is the one that counts.`
   }[is]()
   return h('section', { class: 'receipt' }, h('h3', null, 'Receipt'),
     h('p', { class: ['failed', 'off', 'currency'].includes(is) ? 'small warn' : 'small soft' }, text),
-    r.items.length ? h('ul', { class: 'num' }, r.items.map(i => h('li', null,
-      h('span', null, i.name, i.discount ? h('span', { class: 'soft small' }, `${money(Math.round(i.discount * 100))} off`) : null), h('span', null, num(i.amount))))) : null,
-    h('div', { class: 'links' },
-      h('a', { class: 'link', href: `/api/ledger/books/${book.id}/expenses/${e.id}/photo`, target: '_blank' }, 'Open photo'),
-      r.link ? h('a', { class: 'link', href: r.link, target: '_blank', rel: 'noopener noreferrer' }, 'Open in Google Drive') : null))
+    r.items.length ? h('ul', { class: 'num' }, [...r.items, r.card_fee ? { name: 'Card fee', amount: r.card_fee, fee: true } : null].filter(Boolean).map(i => h('li', { class: i.fee ? 'soft' : null },
+      h('span', null, i.name), h('span', null, num(i.amount))))) : null,
+    h('details', { ontoggle: event => { if (event.target.open && !photo.src) photo.src = `/api/ledger/books/${book.id}/expenses/${e.id}/photo` } },
+      h('summary', { class: 'link' }, 'Show photo'), photo),
+    r.link ? h('div', null, h('a', { class: 'link', href: r.link, target: '_blank', rel: 'noopener noreferrer' }, 'Open in Google Drive')) : null)
 }
 
 let marking = 0
@@ -448,7 +481,7 @@ function settlementView(book, s) {
   const unit = book.settle_currency
   const n = book.members.length
   const line = (id, value) => [person(book, id), h('span', null, value)]
-  const personal = s.rows.some(r => r.personal)
+  const uneven = s.rows.some(r => r.own)
   const extra = s.rows.filter(r => r.share > Math.min(...s.rows.map(x => x.share)))
   return h('div', { class: 'sums num' },
     h('h2', null, `Settle up in ${unit}`),
@@ -459,9 +492,9 @@ function settlementView(book, s) {
       h('li', null, h('h3', null, `2. Shared costs, divided by ${n}`),
         h('p', null, `${money(s.shared)} ÷ ${n} = ${money(Math.min(...s.rows.map(r => r.share)))} each`),
         extra.length ? h('p', { class: 'small' }, `The uneven 0.01 goes to ${new Intl.ListFormat('en').format(extra.map(r => r.name))}.`) : null),
-      personal ? h('li', null, h('h3', null, '3. Add personal costs'),
-        s.rows.map(r => h('div', { class: 'step' }, line(r.id, `${money(r.share)} + ${money(r.personal)} = ${money(r.owes)}`)))) : null,
-      h('li', null, h('h3', null, `${personal ? 4 : 3}. Paid minus owed`),
+      uneven ? h('li', null, h('h3', null, '3. Add personal costs and set shares'),
+        s.rows.map(r => h('div', { class: 'step' }, line(r.id, `${money(r.share)} + ${money(r.own)} = ${money(r.owes)}`)))) : null,
+      h('li', null, h('h3', null, `${uneven ? 4 : 3}. Paid minus owed`),
         s.rows.map(r => h('div', { class: 'step' }, line(r.id, `${money(r.paid)} − ${money(r.owes)} = ${signed(r.net)}`))))),
     transfers.length
       ? h('ul', { class: 'flows' }, transfers.map(t => transferView(book, t)))
@@ -474,13 +507,13 @@ function resultsView(book) {
   const me = s.rows.find(r => r.id === book.members.find(m => m.email === state.me)?.id) || s.rows[0]
   const several = book.members.length > 1
   const mine = several && state.scope === 'mine'
-  const cats = byCategory(book.expenses, book.categories, mine ? me : null)
+  const cats = byCategory(book.expenses, book.categories, book.members, mine ? me : null)
   const total = mine ? me.owes : s.total
   return h('section', { class: 'results' },
     several ? settlementView(book, s) : null,
     h('div', null, h('h2', null, 'What you actually spent'),
       h('p', { class: 'big' }, `${money(me.owes)} `, h('small', null, book.settle_currency)),
-      several ? h('p', { class: 'soft num' }, `${money(me.personal)} personal + ${money(me.share)} share of shared costs`) : null),
+      several ? h('p', { class: 'soft num' }, `${money(me.own)} personal and set shares + ${money(me.share)} share of shared costs`) : null),
     h('div', null, h('h2', null, 'Where it went'),
       several ? h('div', { class: 'cats' }, choices('scope', [['mine', 'You'], ['all', 'Everyone']], state.scope, v => { state.scope = v; render() })) : null,
       h('ul', { class: 'cats' }, cats.map(([name, c]) => {
@@ -489,7 +522,28 @@ function resultsView(book) {
         return h('li', null, h('div', { class: 'between' }, h('span', null, name),
           h('span', { class: 'num' }, `${money(c)} `, h('span', { class: 'soft' }, `${((c / total) * 100).toFixed(1)}%`))),
         h('div', { class: 'track' }, bar))
-      }))))
+      }))),
+    h('div', null, h('h2', null, 'Download'), h('p', { class: 'soft' }, 'Every entry in this book, with who paid, shares, rates and receipt items.'),
+      h('div', { class: 'two saves' }, [['json', 'JSON'], ['csv', 'CSV']].map(([kind, label]) =>
+        h('button', { class: 'plain', 'aria-label': `Download ${label}`, onclick: e => download(book, kind, e.target) }, label)))))
+}
+
+async function download(book, kind, button) {
+  button.disabled = true
+  try {
+    const { data, raw } = await api('GET', `/books/${book.id}/export.${kind}`)
+    const text = kind === 'csv' ? '\ufeff' + raw : JSON.stringify(data, null, 2)
+    const file = new File([text], `${book.name.replace(/[\\/:*?"<>|]/g, ' ')} ${wall(new Date(), deviceTz).slice(0, 10)}.${kind}`, { type: kind === 'csv' ? 'text/csv' : 'application/json' })
+    if (navigator.standalone && navigator.canShare?.({ files: [file] })) await navigator.share({ files: [file] })
+    else {
+      const url = URL.createObjectURL(file)
+      h('a', { href: url, download: file.name }).click()
+      setTimeout(() => URL.revokeObjectURL(url), 60000)
+    }
+  } catch (e) {
+    if (e.name !== 'AbortError') toast(e.message)
+  }
+  button.disabled = false
 }
 
 async function shrink(file) {
@@ -519,18 +573,20 @@ function openEntry(entry) {
   const target = book.settle_currency
   const several = book.members.length > 1
   const solo = book.members[0].id
+  const now = new Date()
   const d = entry ? { ...entry } : {
     id: newId(), name: '', currency: book.currency, category: null, rate: null, rate_source: null,
-    paid_by: solo, owed_by: several ? undefined : solo,
-    local_time: wall(new Date(), deviceTz), local_tz: deviceTz
+    paid_by: solo, shares: several ? undefined : null, reference: '',
+    local_time: wall(now, deviceTz) + now.toISOString().slice(16, 23), local_tz: deviceTz
   }
   const error = h('p', { class: 'error', role: 'alert' })
   const amount = h('input', { class: 'num', type: 'number', inputmode: 'decimal', min: '0.01', step: '0.01', required: true, value: entry ? d.amount : '', 'aria-label': 'Amount', placeholder: '0.00' })
   const money3 = currencySelect(d.currency, [book.currency, target, ...book.expenses.map(e => e.currency)], { 'aria-label': 'Currency', onchange: () => { d.currency = money3.value; loadRate(); drawParts() } })
   const name = h('input', { value: d.name, required: true, maxlength: 120 })
-  const time = h('input', { type: 'datetime-local', value: d.local_time, required: true, onchange: () => {
+  const reference = h('input', { value: d.reference, maxlength: 200, placeholder: 'Order number, card, note' })
+  const time = h('input', { type: 'datetime-local', value: d.local_time.slice(0, 16), required: true, onchange: () => {
     const moved = time.value.slice(0, 10) !== d.local_time.slice(0, 10)
-    d.local_time = time.value
+    d.local_time = time.value && time.value.slice(0, 16) + ':00.000'
     drawHome()
     if (moved && d.rate_source !== 'Manual') loadRate()
   } })
@@ -573,7 +629,7 @@ function openEntry(entry) {
     } }), h('span', null, m.name))))
 
   const drawHome = () => {
-    home.textContent = d.local_time ? `${wall(toUtc(d.local_time, d.local_tz), book.home_tz).replace('T', ' ')} in ${book.home_tz.replaceAll('_', ' ')}` : ''
+    home.replaceChildren(...d.local_time ? [stamp(d.local_time, d.local_tz), h('br'), `${wall(toUtc(d.local_time, d.local_tz), book.home_tz).replace('T', ' ')} in ${book.home_tz.replaceAll('_', ' ')}`] : [])
   }
   const drawRate = message => {
     rateBox.hidden = d.currency === target
@@ -608,26 +664,29 @@ function openEntry(entry) {
     const was = scanned ? scanned.was : d.local_time
     if (scanned && name.value === scanned.shop) name.value = ''
     if (scanned && d.local_time === scanned.time) d.local_time = scanned.was
-    if (scanned) amount.value = ''
-    if (found.amount) amount.value = found.amount
-    else missing.push('amount')
-    if (found.currency && currencies.includes(found.currency)) {
-      if (![...money3.options].some(o => o.value === found.currency)) money3.append(h('option', { value: found.currency }, found.currency))
-      money3.value = d.currency = found.currency
-    } else missing.push('currency')
+    if (scanned && amount.value === scanned.amount) amount.value = ''
+    const typed = amount.value !== ''
+    if (!typed) {
+      if (found.amount) amount.value = found.amount
+      else missing.push('amount')
+      if (found.currency && currencies.includes(found.currency)) {
+        if (![...money3.options].some(o => o.value === found.currency)) money3.append(h('option', { value: found.currency }, found.currency))
+        money3.value = d.currency = found.currency
+      } else missing.push('currency')
+    }
     const shop = found.shop && !name.value ? found.shop : null
     if (shop) name.value = shop
-    if (found.date) d.local_time = `${found.date}T${found.time || d.local_time.slice(11)}`
+    if (found.date) d.local_time = `${found.date}T${found.time ? found.time + ':00.000' : d.local_time.slice(11)}`
     else missing.push('date')
-    time.value = d.local_time
+    time.value = d.local_time.slice(0, 16)
     drawHome()
-    scanned = { shop, time: d.local_time, was }
+    scanned = { shop, time: d.local_time, was, amount: typed ? null : amount.value }
     drawParts()
     loadRate()
     scanNote.textContent = [
-      found.sure ? 'Filled in from the receipt. Check it before you save.' : found.amount ? 'Filled in, but the amount may be wrong. Compare it with the receipt.' : '',
+      typed ? 'Your amount stays as you typed it.' : found.sure ? 'Filled in from the receipt. Check it before you save.' : found.amount ? 'Filled in, but the amount may be wrong. Compare it with the receipt.' : '',
       missing.length ? `Not found: ${missing.join(', ')}.` : ''].filter(Boolean).join(' ')
-    scanNote.classList.toggle('warn', !found.sure || missing.length > 0)
+    scanNote.classList.toggle('warn', !typed && !found.sure || missing.length > 0)
   }
   const idle = state.readAt ? entry?.receipt ? 'Replace the receipt photo' : 'Add a receipt photo' : entry?.receipt ? 'Scan the receipt again' : 'Scan a receipt'
   let photo = null
@@ -653,26 +712,70 @@ function openEntry(entry) {
     }
     camera.disabled = false
     scanLabel.textContent = photo ? 'Use another photo' : idle
+    scanButton.classList.toggle('has', !!(photo || entry?.receipt))
   } })
   const scanLabel = h('span', null, idle)
+  const scanButton = h('label', { class: entry?.receipt ? 'plain has' : 'plain' }, ring(), camera, scanLabel)
 
-  const people = book.members.map(m => [m.id, m.name])
+  let chosen = !!entry
+  const weights = new Map()
+  const whoBox = h('div', { class: 'who-for' })
+  const whoNote = h('p', { class: 'soft small num', 'aria-live': 'polite' })
+  const drawShares = () => {
+    const list = book.members.map(m => Number(weights.get(m.id)) || 0)
+    const each = split(toCents(amount.value) || 0, list)
+    whoNote.textContent = !list.some(Boolean) ? 'Give at least one person a share'
+      : toCents(amount.value) ? book.members.map((m, i) => `${m.name} ${money(each[i])}`).join(', ') + ` ${d.currency}` : 'Use 1 and 1 for equal, 2 and 1 for double, 0 to leave someone out'
+  }
+  const setShares = shares => {
+    d.shares = shares
+    const ids = Object.keys(shares || {})
+    const kind = shares === undefined ? undefined : !shares ? '' : ids.length === 1 && book.members.some(m => m.id === ids[0]) ? ids[0] : 'shares'
+    drawWho(kind)
+  }
+  const readShares = () => { d.shares = Object.fromEntries(book.members.map(m => [m.id, Number(weights.get(m.id)) || 0]).filter(([, w]) => w > 0)) }
+  const drawWho = kind => {
+    if (kind === 'shares') for (const m of book.members) weights.set(m.id, String(d.shares ? d.shares[m.id] || 0 : 1))
+    whoBox.replaceChildren(
+      choices('owed', [['', 'Everyone'], ...book.members.map(m => [m.id, m.name]), ['shares', 'Set shares']], kind, v => {
+        chosen = true
+        if (v !== 'shares') return setShares(v ? { [v]: 1 } : null)
+        d.shares = null
+        drawWho('shares')
+        readShares()
+      }),
+      ...kind === 'shares' ? [h('div', { class: 'parts' }, book.members.map(m => h('label', null, h('span', { class: inkOf(book, m.id) }, m.name),
+        h('input', { class: 'num', type: 'number', inputmode: 'decimal', min: 0, max: 1000, step: 'any', value: weights.get(m.id), 'aria-label': `Shares of ${m.name}`, oninput: e => {
+          chosen = true
+          weights.set(m.id, e.target.value)
+          readShares()
+          drawShares()
+        } }))), whoNote)] : [])
+    drawShares()
+  }
+  const pickCategory = v => {
+    d.category = v || null
+    if (!chosen && several) setShares(book.categories.find(c => c.name === v)?.shares || undefined)
+  }
+  amount.addEventListener('input', drawShares)
+  money3.addEventListener('change', drawShares)
   const names = book.categories.map(c => c.name)
   if (d.category && !names.includes(d.category)) names.push(d.category)
   const form = submitting(h('form', null,
     h('div', { class: 'between' }, h('h2', null, entry ? 'Edit entry' : 'New entry'),
       h('button', { type: 'button', class: 'link', onclick: () => sheet.close() }, 'Cancel')),
-    h('div', { class: 'scan' }, h('label', { class: 'plain' }, camera, scanLabel), scanNote),
+    h('div', { class: 'scan' }, scanButton, scanNote),
     h('div', { class: 'two amount' }, amount, money3),
     field('What was it?', name),
     several ? h('fieldset', null, h('legend', null, 'Who paid? Pick one or more'), payerPicks(), partsBox) : null,
-    several ? h('fieldset', null, h('legend', null, 'Who was it for?'),
-      choices('owed', [['', 'Everyone'], ...people], d.owed_by === null ? '' : d.owed_by, v => { d.owed_by = v || null })) : null,
     h('fieldset', null, h('legend', null, 'Category (optional)'),
-      choices('category', [['', 'None'], ...names.map(n => [n, n])], d.category || '', v => { d.category = v || null })),
+      choices('category', [['', 'None'], ...names.map(n => [n, n])], d.category || '', pickCategory)),
+    several ? h('fieldset', null, h('legend', null, 'Who was it for?'), whoBox) : null,
+    field('Reference (optional)', reference),
     entry?.receipt ? receiptView(book, entry) : null,
     rateBox,
     h('div', null, h('div', { class: 'people' }, field('Time there', time), field('Time zone there', tz)), home),
+    entry?.updated_at ? h('p', { class: 'soft small' }, `Last saved by ${book.members.find(m => m.email === entry.updated_by)?.name || entry.updated_by}, ${wall(new Date(entry.updated_at), deviceTz).replace('T', ' ')}`) : null,
     error,
     h('div', { class: 'save' },
       entry ? h('button', { type: 'button', class: 'link danger', onclick: async () => {
@@ -692,9 +795,9 @@ function openEntry(entry) {
     const { parts: list, left } = parts()
     if (who.length > 1 && left) throw new Error(`Payments must add up to ${money(toCents(amount.value))} ${d.currency}`)
     if (who.length > 1 && list.some(c => c <= 0)) throw new Error('Each person who paid needs an amount')
-    if (d.owed_by === undefined) throw new Error('Choose who it was for')
+    if (d.shares === undefined || d.shares && !Object.keys(d.shares).length) throw new Error('Choose who it was for')
     await api('PUT', `/books/${book.id}/expenses/${d.id}`, {
-      ...d, paid_by: who[0], payers: who.length > 1 ? Object.fromEntries(who.map((id, i) => [id, list[i] / 100])) : null, name: name.value, amount: Number(amount.value), rate: Number(rate.value), rate_source: d.rate_source
+      ...d, paid_by: who[0], payers: who.length > 1 ? Object.fromEntries(who.map((id, i) => [id, list[i] / 100])) : null, name: name.value, reference: reference.value, amount: Number(amount.value), rate: Number(rate.value), rate_source: d.rate_source
     })
     if (photo) {
       await api('PUT', `/books/${book.id}/expenses/${d.id}/photo`, photo).catch(e => {
@@ -709,6 +812,7 @@ function openEntry(entry) {
   drawHome()
   drawRate()
   drawPayers()
+  setShares(d.shares)
   if (!entry) loadRate()
   sheet.showModal()
   amount.focus()

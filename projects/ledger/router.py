@@ -17,6 +17,7 @@ from fastapi.routing import APIRoute
 
 from . import drive, mail, photos
 from .backup import back_up, send_backup
+from .export import read_detail, records, to_csv, to_json
 from .models import BookChange, Code, Currency, Expense, NewBook, Payment, SignIn, Start, cents, clean_email, matches
 from .photos import MAX_PHOTO, database
 from .store import Store, list_books, load_book
@@ -27,6 +28,7 @@ COOKIE = "ledger_session"
 SESSION_DAYS = 90
 CODE_MINUTES = 10
 MAX_BODY = 100_000
+MAX_CODES = 200
 store = Store()
 codes = {}
 codes_lock = Lock()
@@ -39,8 +41,10 @@ async def daily():
     while True:
         try:
             await asyncio.to_thread(back_up, store, send_backup)
+            photos.state["backup_failed"] = False
         except Exception as error:
             log.warning("Ledger backup failed: %s", error)
+            photos.state["backup_failed"] = True
         await asyncio.sleep(3600)
 
 
@@ -152,6 +156,7 @@ def new_session(email):
 def login(body: SignIn):
     now = time.time()
     code = f"{secrets.randbelow(10**6):06}"
+    known = may_sign_in(body.email)
     with codes_lock:
         for email in [e for e, c in codes.items() if c["expires"] < now]:
             del codes[email]
@@ -159,11 +164,12 @@ def login(body: SignIn):
         if old and old["window"] < now:
             old = None
         need(not old or old["sent"] < 3, "Too many codes requested. Try again in 10 minutes", 429)
-        need(len(codes) < 200, "Too many sign-ins right now. Try again in 10 minutes", 429)
+        if not known and len(codes) >= MAX_CODES:
+            return {"mailed": mail.ready()}
         codes[body.email] = {
             "hash": digest(code), "tries": 0, "expires": now + CODE_MINUTES * 60,
             "sent": old["sent"] + 1 if old else 1, "window": old["window"] if old else now + CODE_MINUTES * 60}
-    if may_sign_in(body.email):
+    if known:
         try:
             mail.send_code(body.email, code, CODE_MINUTES)
         except Exception as error:
@@ -224,7 +230,7 @@ def people(change, old, email):
 def save_people(sql, book_id, members, removed):
     for m in removed:
         used = sql(
-            """select 1 from expenses where book_id = $1 and (paid_by = $2 or owed_by = $2 or contains(payers, $2))
+            """select 1 from expenses where book_id = $1 and (paid_by = $2 or contains(shares, $2) or contains(payers, $2))
             union all select 1 from payments where book_id = $1 and (from_id = $2 or to_id = $2) limit 1""", book_id, m["id"])
         need(not used, f"{m['name']} is used in entries or paid transfers. Change those first", 409)
         sql("delete from members where id = $1 and book_id = $2", m["id"], book_id)
@@ -235,7 +241,10 @@ def save_people(sql, book_id, members, removed):
             m["id"], book_id, m["name"], m["email"], place)
 
 
-def categories(change):
+def categories(change, members):
+    ids = {m["id"] for m in members}
+    for c in change.categories:
+        c.shares = {m: s for m, s in (c.shares or {}).items() if s and m in ids} or None
     return json.dumps([c.model_dump() for c in change.categories], ensure_ascii=False)
 
 
@@ -246,7 +255,7 @@ def new_book(body: NewBook, email: Me):
     with store.work() as sql:
         sql(
             "insert into books (id, name, mode, currency, settle_currency, home_tz, categories, start_date) values ($1, $2, $3, $4, $5, $6, $7, $8)",
-            book_id, body.name, body.mode, body.currency, body.settle_currency, body.home_tz, categories(body), body.start_date and body.start_date.isoformat())
+            book_id, body.name, body.mode, body.currency, body.settle_currency, body.home_tz, categories(body, members), body.start_date and body.start_date.isoformat())
         save_people(sql, book_id, members, [])
     return {"id": book_id}
 
@@ -256,17 +265,25 @@ def get_book(book_id: str, email: Me):
     with store.work() as sql:
         book = load_book(sql, book_id, email)
         book["expenses"] = sql(
-            """select * exclude (book_id, home_time, utc_time) replace (amount::double as amount, strftime(local_time, '%Y-%m-%dT%H:%M') as local_time),
+            """select * exclude (book_id, home_time, utc_time) replace (amount::double as amount, strftime(local_time, '%Y-%m-%dT%H:%M:%S.%g') as local_time),
             strftime(home_time, '%Y-%m-%dT%H:%M') as home_time from expenses where book_id = $1 order by expenses.utc_time desc, id""", book_id)
         book["payments"] = sql('select id, from_id as "from", to_id as "to", amount from payments where book_id = $1 order by paid_at, id', book_id)
         receipts = {r.pop("id"): r for r in sql("select id, state, found, link from receipts where book_id = $1", book_id)}
     for e in book["expenses"]:
-        e["payers"] = json.loads(e["payers"] or "null")
+        e |= {"payers": json.loads(e["payers"] or "null"), "shares": json.loads(e["shares"] or "null"), "reference": e["reference"] or ""}
         r = receipts.get(e["id"])
-        found = json.loads(r["found"] or "{}") if r else {}
-        e["receipt"] = r and {
-            "state": r["state"], "link": r["link"] if is_admin(email) else None, "items": found.get("items", []), "amount": found.get("amount"), "currency": found.get("currency")}
+        e["receipt"] = r and {"state": r["state"], "link": r["link"] if is_admin(email) else None} | read_detail(json.loads(r["found"] or "{}"))
     return book
+
+
+@router.get("/books/{book_id}/export.json")
+def export_json(book_id: str, email: Me):
+    return Response(to_json(records(get_book(book_id, email))), media_type="application/json")
+
+
+@router.get("/books/{book_id}/export.csv")
+def export_csv(book_id: str, email: Me):
+    return Response(to_csv(records(get_book(book_id, email))), media_type="text/csv")
 
 
 @router.put("/books/{book_id}")
@@ -275,7 +292,7 @@ def change_book(book_id: str, body: BookChange, email: Me):
         members, removed = people(body, load_book(sql, book_id, email)["members"], email)
         sql(
             "update books set name = $2, currency = $3, home_tz = $4, categories = $5, start_date = $6 where id = $1",
-            book_id, body.name, body.currency, body.home_tz, categories(body), body.start_date and body.start_date.isoformat())
+            book_id, body.name, body.currency, body.home_tz, categories(body, members), body.start_date and body.start_date.isoformat())
         save_people(sql, book_id, members, removed)
     return {"id": book_id}
 
@@ -294,7 +311,7 @@ def save_expense(book_id: str, entry_id: EntryId, body: Expense, email: Me):
         book = load_book(sql, book_id, email)
         ids = {m["id"] for m in book["members"]}
         need({body.paid_by, *(body.payers or {})} <= ids, "Choose who paid")
-        need(body.owed_by is None or body.owed_by in ids, "Choose who it was for")
+        need(set(body.shares or {}) <= ids, "Choose who it was for")
         same = body.currency == book["settle_currency"]
         rate = 1 if same else body.rate or 0
         need(math.isfinite(rate) and 0 < rate < 1e9, f"Enter the {body.currency} to {book['settle_currency']} rate")
@@ -302,14 +319,15 @@ def save_expense(book_id: str, entry_id: EntryId, body: Expense, email: Me):
         need(same or 1 <= len(source) <= 80, "Rate source must be 1 to 80 characters")
         utc = to_utc(body.local_time, body.local_tz)
         payers = body.payers and json.dumps({m: cents(a) / 100 for m, a in body.payers.items()})
+        row = {
+            "book_id": book_id, "id": entry_id, "name": body.name, "amount": f"{cents(body.amount) / 100:.2f}", "currency": body.currency, "rate": float(rate), "rate_source": source,
+            "category": body.category, "paid_by": body.paid_by, "payers": payers, "shares": body.shares and json.dumps(body.shares), "reference": body.reference or None,
+            "local_time": body.local_time, "local_tz": body.local_tz, "home_time": wall(utc, book["home_tz"]), "home_tz": book["home_tz"],
+            "utc_time": utc.strftime("%Y-%m-%dT%H:%M:%S.%f"), "created_at": now_ms(), "updated_at": now_ms(), "updated_by": email}
+        changes = ", ".join(f"{c} = excluded.{c}" for c in row if c not in ("book_id", "id", "created_at"))
         sql(
-            """insert into expenses values ($1, $2, $3, $4::decimal(18,2), $5, $6, $7, $8, $9, $10, $11::timestamp, $12, $13::timestamp, $14, $15::timestamp, $16, $17)
-            on conflict (book_id, id) do update set name = excluded.name, amount = excluded.amount, currency = excluded.currency,
-            rate = excluded.rate, rate_source = excluded.rate_source, category = excluded.category, paid_by = excluded.paid_by,
-            owed_by = excluded.owed_by, local_time = excluded.local_time, local_tz = excluded.local_tz, home_time = excluded.home_time,
-            home_tz = excluded.home_tz, utc_time = excluded.utc_time, updated_by = excluded.updated_by, payers = excluded.payers""",
-            book_id, entry_id, body.name, f"{cents(body.amount) / 100:.2f}", body.currency, float(rate), source, body.category, body.paid_by, body.owed_by,
-            body.local_time, body.local_tz, wall(utc, book["home_tz"]), book["home_tz"], utc.strftime("%Y-%m-%dT%H:%M:%S"), email, payers)
+            f"""insert into expenses ({", ".join(row)}) values ({", ".join(f"${i}" for i in range(1, len(row) + 1))})
+            on conflict (book_id, id) do update set {changes}""", *row.values())
     return {}
 
 

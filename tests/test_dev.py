@@ -39,7 +39,7 @@ def test_the_admin_link_needs_an_admin(client, monkeypatch):
     monkeypatch.setenv("LEDGER_ADMIN_EMAIL", "Boss@example.com")
     client.get(f"/open/{dev.demo_key('admin')}")
     me = client.get("/api/ledger/me").json()
-    assert me["email"] == "boss@example.com" and me["admin"] == {"waiting": 0, "mail": False, "drive": False}
+    assert me["email"] == "boss@example.com" and me["admin"] == {"waiting": 0, "mail": False, "drive": False, "drive_failed": False, "backup_failed": False}
 
 
 def test_a_wrong_demo_link_does_not(client):
@@ -130,5 +130,29 @@ def test_drive_setup(google, tmp_path, capsys):
 def test_drive_setup_saves_nothing_when_refused(google, tmp_path):
     google.answer = "error=access_denied"
     with pytest.raises(SystemExit, match="access_denied"):
+        dev.set_up_drive()
+    assert not (tmp_path / ".env").exists()
+
+
+def test_drive_setup_waits_until_drive_is_on(google, tmp_path, monkeypatch, capsys):
+    answers = [RuntimeError("Google answered 403: Google Drive API has not been used in project 12 before or it is disabled")] * 2 + ["folder-id"]
+
+    def folder(*_):
+        answer = answers.pop(0)
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
+    monkeypatch.setattr("builtins.input", lambda _: "12-me.apps.googleusercontent.com")
+    monkeypatch.setattr(dev.drive, "folder", folder)
+    dev.set_up_drive()
+    assert not answers and len(google.calls) == 2 and "LEDGER_DRIVE_REFRESH_TOKEN=long-lived" in (tmp_path / ".env").read_text()
+    assert capsys.readouterr().out.count("drive.googleapis.com?project=12\n") == 2
+
+
+def test_drive_setup_stops_at_other_problems(google, tmp_path, monkeypatch):
+    def folder(*_):
+        raise RuntimeError("Google answered 500: broken")
+    monkeypatch.setattr(dev.drive, "folder", folder)
+    with pytest.raises(SystemExit, match="500"):
         dev.set_up_drive()
     assert not (tmp_path / ".env").exists()

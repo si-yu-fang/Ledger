@@ -161,7 +161,6 @@ def find_items(rows, total, whole):
         if cut:
             if items and not re.search(r"I ALT|TOTAL", plain) and price <= items[-1]["amount"]:
                 items[-1]["amount"] -= price
-                items[-1]["discount"] = items[-1].get("discount", 0) + price
             else:
                 items.append({"name": tidy(name) or "Discount", "amount": -price})
         elif re.fullmatch(rf"\s*(?:{TIMES}[^\d]*)?", name):

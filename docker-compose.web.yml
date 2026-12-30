@@ -1,0 +1,7 @@
+services:
+  ledger:
+    networks: [web]
+networks:
+  web:
+    external: true
+    name: portfolio_default

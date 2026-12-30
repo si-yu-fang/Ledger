@@ -109,6 +109,17 @@ def wait_for_google(server, state):
     return server.found
 
 
+def make_folder(project):
+    while True:
+        try:
+            return drive.folder("receipts", "Ledger receipts")
+        except RuntimeError as error:
+            if "has not been used" not in str(error):
+                raise
+        print(f"Google Drive is still off for this project. Press Enable on this page:\nhttps://console.cloud.google.com/apis/library/drive.googleapis.com?project={project}\n")
+        input("Wait a minute after that, then press Enter here to try again: ")
+
+
 def set_up_drive():
     print("Receipt photos will be saved in a new folder in your Google Drive.")
     print("The app can only see files it made itself. The README explains where to get these two values.\n")
@@ -131,7 +142,7 @@ def set_up_drive():
             "client_id": client, "client_secret": secret, "code": found["code"], "code_verifier": proof, "redirect_uri": back, "grant_type": "authorization_code"}).encode())
         new = {"LEDGER_DRIVE_CLIENT_ID": client, "LEDGER_DRIVE_CLIENT_SECRET": secret, "LEDGER_DRIVE_REFRESH_TOKEN": answer["refresh_token"]}
         os.environ.update(new)
-        drive.folder("receipts", "Ledger receipts")
+        make_folder(client.partition("-")[0])
     except (OSError, RuntimeError, KeyError) as error:
         sys.exit(f"Google Drive did not work: {error}. Nothing was saved")
     write_settings(SETTINGS, new)

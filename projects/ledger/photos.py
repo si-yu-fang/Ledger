@@ -24,7 +24,7 @@ NIGHT_SECONDS = 180
 CHECK_SECONDS = 15
 reader_lock = Lock()
 recent = {}
-state = {"asked": 0, "child": None, "stopping": False}
+state = {"asked": 0, "child": None, "stopping": False, "drive_failed": False, "backup_failed": False}
 
 
 def database():
@@ -152,17 +152,20 @@ async def work(store):
                 await asyncio.sleep(0.5)
         except Exception as error:
             log.warning("Receipts could not be read: %s", error)
-        try:
-            while drive.ready() and time.monotonic() >= rest and await asyncio.to_thread(send_next, store):
-                await asyncio.sleep(0)
-        except Exception as error:
-            log.warning("A photo could not be sent to Google Drive, next try in an hour: %s", error)
-            rest = time.monotonic() + 3600
+        if drive.ready() and time.monotonic() >= rest:
+            try:
+                while await asyncio.to_thread(send_next, store):
+                    await asyncio.sleep(0)
+                state["drive_failed"] = False
+            except Exception as error:
+                log.warning("A photo could not be sent to Google Drive, next try in an hour: %s", error)
+                state["drive_failed"] = True
+                rest = time.monotonic() + 3600
         await asyncio.sleep(CHECK_SECONDS)
 
 
 def start():
-    state.update(asked=0, stopping=False)
+    state.update(asked=0, stopping=False, drive_failed=False, backup_failed=False)
     recent.clear()
 
 
@@ -175,4 +178,4 @@ def stop():
 def status(store):
     with store.work() as sql:
         waiting = sql("select count(*) as n from receipts where state = 'waiting'")[0]["n"]
-    return {"waiting": waiting, "mail": bool(setting("SMTP_URL")), "drive": drive.ready()}
+    return {"waiting": waiting, "mail": bool(setting("SMTP_URL")), "drive": drive.ready(), "drive_failed": state["drive_failed"], "backup_failed": state["backup_failed"]}

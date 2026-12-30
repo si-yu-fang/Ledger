@@ -259,12 +259,22 @@ dialog[open] { animation: rise .38s cubic-bezier(.16, 1, .3, 1); }
 @keyframes rise { from { transform: translateY(60px); opacity: 0; } }
 dialog::backdrop { background: rgb(0 0 0 / .45); }
 dialog form { padding: 16px 20px 0; }
+.who-for .parts { margin-bottom: 10px; }
+.saves { margin-top: 16px; }
 .scan { display: grid; gap: 10px; }
 .scan .plain { position: relative; display: grid; place-content: center; font-weight: 650; cursor: pointer; }
 .scan .plain > span { margin: 0; font-size: 1rem; font-weight: 650; }
 .scan input:not([type=radio], [type=checkbox]) { position: absolute; inset: 0; width: 100%; height: 100%; opacity: 0; cursor: pointer; }
 .scan .plain:focus-within { outline: 2px solid #fff; outline-offset: 2px; }
 .scan .plain:has(:disabled) { opacity: .6; }
+.scan .has { background: var(--blue); }
+.ring { display: none; position: absolute; inset: 1.5px; width: calc(100% - 3px); height: calc(100% - 3px); overflow: visible; pointer-events: none; }
+.has > .ring { display: block; }
+.ring rect { fill: none; stroke: var(--cyan); stroke-width: 3; stroke-dasharray: 16 84; animation: orbit 4s linear infinite; }
+.ring rect:nth-child(2) { stroke: #fff; stroke-dasharray: 0 16 18 66; }
+.ring rect:nth-child(3) { stroke: var(--yellow); stroke-dasharray: 0 34 8 58; }
+.ring rect:nth-child(4) { stroke: var(--red); stroke-dasharray: 0 42 8 50; }
+@keyframes orbit { from { stroke-dashoffset: 0; } to { stroke-dashoffset: -100; } }
 .scan p:empty { display: none; }
 .warn { color: #ffe35c; }
 .mark { display: block; }
@@ -272,7 +282,7 @@ dialog form { padding: 16px 20px 0; }
 .receipt li { display: flex; justify-content: space-between; gap: 16px; padding: 9px 0; border-top: 1px solid var(--line); }
 .receipt li > span:first-child { overflow-wrap: anywhere; }
 .receipt li .small, .admin p > .small { display: block; }
-.links { display: flex; flex-wrap: wrap; gap: 0 20px; }
+.receipt img { display: block; width: 100%; margin-top: 8px; border-radius: 12px; }
 .admin { display: grid; gap: 14px; margin-top: 34px; padding-top: 22px; border-top: 1px solid var(--line); }
 .amount { grid-template-columns: 1fr 108px; }
 .amount input { font: 700 2.25rem/1 var(--display); font-variant-numeric: lining-nums; min-height: 68px; text-shadow: var(--split); }
