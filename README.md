@@ -54,7 +54,7 @@ Optional. Without it, photos stay on the server, up to 500 MB. The app only sees
 docker compose up -d --build
 ```
 
-The app listens on `127.0.0.1:8001`, so put an HTTPS proxy in front of it. It is limited to 0.75 CPU and 450 MB of RAM. The image takes about 560 MB.
+The app listens on `127.0.0.1:8001`, so put an HTTPS proxy in front of it. It is limited to 0.75 CPU and 450 MB of RAM. The image takes about 340 MB of disk.
 
 If Caddy runs in another Compose project on the same server, set that project's network in `docker-compose.web.yml` and use both files:
 
@@ -67,6 +67,12 @@ Then add this to the site in your `Caddyfile`, above its other `reverse_proxy`:
 ```text
 @ledger path /tool/ledger /tool/ledger/* /api/ledger/*
 reverse_proxy @ledger ledger:8000
+```
+
+After each update, remove old images and the build cache. This cleans the whole server, but keeps images in use and all data:
+
+```bash
+docker image prune -f && docker builder prune -af
 ```
 
 ## Settings

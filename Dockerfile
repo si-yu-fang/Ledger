@@ -3,7 +3,11 @@ WORKDIR /srv
 ENV PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1 DATA_DIR=/data
 COPY requirements.txt .
 RUN pip install --no-cache-dir --root-user-action=ignore -r requirements.txt \
- && find /usr/local/lib/python3.13/site-packages -type d -name tests -prune -exec rm -rf {} + \
+ && pip uninstall -y --root-user-action=ignore protobuf flatbuffers packaging \
+ && cd /usr/local/lib/python3.13/site-packages \
+ && find . -type d -name tests -prune -exec rm -rf {} + \
+ && rm -rf onnxruntime/capi/libonnxruntime.so.* onnxruntime/transformers onnxruntime/tools onnxruntime/quantization onnxruntime/datasets \
+      numpy/random numpy/f2py pillow.libs/libavif-* PIL/_avif.* \
  && useradd --system --uid 10001 ledger && mkdir /data && chown ledger /data
 COPY app.py .
 COPY projects projects
